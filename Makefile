@@ -8,7 +8,7 @@ SANDBOX_IMAGE ?= swarm-sandbox:local
 HARNESS_LABEL := swarm.harness=true
 COV_MIN       ?= 90
 
-.PHONY: help setup build-sandbox lint format typecheck test-unit test-integration \
+.PHONY: help setup build-sandbox smoke-sandbox lint format typecheck test-unit test-integration \
         test-security test-faults ui-build verify-all cleanup-sandboxes check-orphans
 
 help: ## List available targets
@@ -20,6 +20,10 @@ setup: ## Install locked Python dependencies (all extras + dev group)
 
 build-sandbox: ## Build the digest-pinned hardened sandbox image
 	docker build --tag $(SANDBOX_IMAGE) --file sandboxes/Dockerfile sandboxes
+
+smoke-sandbox: ## Start the hardened stack, verify identities/egress/flags/permissions, tear down
+	sandboxes/smoke_check.sh sandboxes/compose.yaml
+	@$(MAKE) --no-print-directory check-orphans
 
 lint: ## Ruff lint + format check (zero violations allowed)
 	$(RUN) ruff check .
@@ -51,7 +55,7 @@ test-faults: ## OOM, tool-timeout and checkpoint-resume resilience tests
 ui-build: ## Install locked UI deps, typecheck and build the production bundle
 	cd ui && npm ci && npm run typecheck && npm run build
 
-verify-all: lint typecheck test-unit build-sandbox test-integration test-security test-faults ui-build check-orphans ## Full acceptance run
+verify-all: lint typecheck test-unit build-sandbox smoke-sandbox test-integration test-security test-faults ui-build check-orphans ## Full acceptance run
 	@echo "verify-all: every gate passed"
 
 cleanup-sandboxes: ## Remove containers and volumes labelled $(HARNESS_LABEL) (never touches other projects)
