@@ -106,6 +106,7 @@ ban-relative-imports = "all"
   "S108",     # tests reference container paths such as /tmp
   "PLR2004",  # literal expected values are clearer in assertions
   "ARG001",   # fixtures requested only for their side effects
+  "ASYNC240", # small blocking file operations in async tests are harmless
 ]
 
 [tool.ruff.format]
