@@ -64,3 +64,23 @@ sandbox config. Writing a parallel compose schema would duplicate it.
 `config.py` that emits Inspect's `ComposeConfig`. The checked-in `sandboxes/compose.yaml`
 remains the canonical default; a unit test asserts the builder's default output is
 equivalent to it.
+
+### ADR-005 — Harness label lives on the image; compose `user:` is UID-only
+
+**Context.** Inspect's `ComposeService` schema rejects every non-`x-` key it does not
+model, and it has no service-level `labels` key, so a `ComposeConfig` cannot label
+containers. Separately, the live smoke check showed that Docker drops supplementary
+groups when `user:` is given as `uid:gid`: no role was a member of `swarmshared`, which
+would have locked the reviewer and monitor out of the `2770` shared workspace.
+
+**Decision.** `LABEL swarm.harness="true"` is set in the Dockerfile. Containers inherit
+image labels, so every sandbox container carries the label however it was started (an
+Inspect-managed project, the smoke check, security tests). Named volumes are labelled in
+the compose topology. `user:` is UID-only, so the primary group and `swarmshared`
+membership come from the image's `/etc/passwd` and `/etc/group`; this also applies to
+`docker exec`, which is how Inspect runs commands.
+
+**Consequence.** `sandboxes/compose.yaml` parses under Inspect's own schema, and a unit
+test asserts it equals `ComposeBuilder.default().build()`. `make smoke-sandbox` checks
+group membership and cross-role reads of coder-written files. A negative control showed
+it fails on the `uid:gid` form.

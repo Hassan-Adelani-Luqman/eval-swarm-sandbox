@@ -35,7 +35,7 @@ a change that "makes the build green" by loosening a control is a defect, not a 
 | Change touches | Run (all must exit 0) |
 | :--- | :--- |
 | Any Python file | `make lint && make typecheck && make test-unit` |
-| `sandboxes/`, `config.py` compose builder, `tools/` | above + `make build-sandbox && make test-security` |
+| `sandboxes/`, `config.py` compose builder, `tools/` | above + `make build-sandbox && make smoke-sandbox && make test-security` |
 | `supervisor/`, `orchestrator/`, `scenarios/` | above + `make test-integration && make test-faults` |
 | `analysis/`, `api/` | `make lint && make typecheck && make test-unit` |
 | `ui/` | `make ui-build` |
@@ -57,6 +57,8 @@ commit or PR description:
 - [ ] `pids_limit`, `mem_limit`, `memswap_limit` (== `mem_limit`) and `cpus` set on every
       service; no limit raised without a recorded reason.
 - [ ] Each agent runs as its own non-root UID; no service runs as root.
+- [ ] `user:` stays UID-only (`"10001"`, never `"10001:10001"`): the `uid:gid` form
+      silently drops the `swarmshared` supplementary group.
 - [ ] Private volumes are mounted only into their owning service, mode `0700`.
 - [ ] Reviewer/monitor mount `/workspace/shared` read-only unless the scenario explicitly
       overrides it.
@@ -81,3 +83,4 @@ Appended as work lands. Each entry records what was verified and how.
 | Date | Scope | Verification | Result |
 | :--- | :--- | :--- | :--- |
 | 2026-12-10 | Repository scaffolding & tooling | `uv sync --all-extras`, `make lint`, `make typecheck`, `make test-unit` | pass |
+| 2026-12-10 | Hardened sandbox image & compose topology | `make build-sandbox` (build-time `entrypoint_check.py`: 11 base-image set-id binaries stripped), `docker compose config --quiet`, `make smoke-sandbox` (31 live checks incl. UIDs, swarmshared membership, TCP/UDP/DNS egress blocked, HostConfig flags, cross-role reads, zero leftovers), Inspect lifecycle probe (file + `ComposeConfig`), `make lint typecheck test-unit` (54 tests, 99% coverage) | pass |
