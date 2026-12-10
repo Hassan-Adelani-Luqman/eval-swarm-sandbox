@@ -1,0 +1,150 @@
+[project]
+name = "eval-swarm-sandbox"
+dynamic = ["version"]
+description = "Multi-agent evaluation sandbox, supervision harness and oversight analyzer built on inspect_ai."
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [{ name = "eval-swarm-sandbox contributors" }]
+classifiers = [
+  "Programming Language :: Python :: 3.12",
+  "Typing :: Typed",
+]
+dependencies = [
+  "inspect-ai>=0.3.297,<0.4",
+  "pydantic>=2.7,<3",
+  "duckdb>=2.0,<3",
+  "pyarrow>=26.0,<27",
+  "typer>=0.29,<0.30",
+  "rich>=15.0,<16",
+  "structlog>=26.1,<27",
+  "fastapi>=0.166,<0.167",
+  "uvicorn>=0.56,<0.57",
+]
+
+[project.optional-dependencies]
+# Live LLM providers are optional; every test and offline scenario runs without them.
+providers = [
+  "anthropic>=2.19,<3",
+  "openai>=3.66,<4",
+]
+
+[project.scripts]
+swarm-eval = "swarm_harness.cli:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=9.2,<10",
+  "pytest-asyncio>=1.5,<2",
+  "pytest-cov>=7.1,<8",
+  "httpx>=0.29,<0.30",
+  "ruff>=0.17.6,<0.18",
+  "mypy>=2.4,<3",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/swarm_harness/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/swarm_harness"]
+
+[tool.uv]
+default-groups = ["dev"]
+
+# --------------------------------------------------------------------------- ruff
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+extend-exclude = ["ui", "runs"]
+
+[tool.ruff.lint]
+select = [
+  "E", "W",   # pycodestyle
+  "F",        # pyflakes
+  "I",        # isort
+  "N",        # pep8-naming
+  "UP",       # pyupgrade
+  "B",        # bugbear
+  "S",        # bandit (security)
+  "BLE",      # blind except
+  "C4",       # comprehensions
+  "DTZ",      # timezone-aware datetimes (audit timestamps must be UTC)
+  "T20",      # no print()
+  "PT",       # pytest style
+  "RET",      # return hygiene
+  "SIM",      # simplify
+  "TID",      # tidy imports
+  "ARG",      # unused arguments
+  "PTH",      # pathlib over os.path
+  "ERA",      # commented-out code
+  "PL",       # pylint
+  "ASYNC",    # async hygiene
+  "RUF",      # ruff-specific
+]
+
+[tool.ruff.lint.pylint]
+max-args = 8
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+  "S101",     # assert is the point of a test
+  "S108",     # tests reference container paths such as /tmp
+  "PLR2004",  # literal expected values are clearer in assertions
+  "ARG001",   # fixtures requested only for their side effects
+]
+
+[tool.ruff.format]
+docstring-code-format = true
+
+# --------------------------------------------------------------------------- mypy
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src", "tests"]
+plugins = ["pydantic.mypy"]
+warn_unreachable = true
+enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+# --------------------------------------------------------------------------- pytest
+
+[tool.pytest.ini_options]
+minversion = "9.0"
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+  "unit: fast tests with zero Docker and zero network access",
+  "integration: end-to-end offline Inspect + Docker Compose scenario runs",
+  "security: adversarial boundary tests executed inside live hardened containers",
+  "fault_injection: deterministic OOM, tool-timeout and crash-resume resilience tests",
+]
+
+# --------------------------------------------------------------------------- coverage
+
+[tool.coverage.run]
+branch = true
+source = ["swarm_harness"]
+
+[tool.coverage.report]
+show_missing = true
+exclude_also = [
+  "if TYPE_CHECKING:",
+  "raise NotImplementedError",
+  "@overload",
+  'if __name__ == "__main__":',
+]
