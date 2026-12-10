@@ -143,14 +143,68 @@ class TestDockerContainerControl:
         with pytest.raises(ValueError, match="invalid container id"):
             DockerContainerControl({"s": container_id})
 
-    async def test_discover_reads_hostnames(self) -> None:
+    def discovery_sandbox(self, hostname: str = CONTAINER) -> LocalSandbox:
         sandbox = LocalSandbox()
-        sandbox.inject(exec_result(0, f"{CONTAINER}\n"), exec_result(0, "0123456789ab\n"))
+        sandbox.inject(exec_result(0, f"{hostname}\n"))
+        return sandbox
+
+    async def test_discover_maps_the_whole_project_from_one_exec(self) -> None:
+        sandbox = self.discovery_sandbox()
+        runner = FakeRunner(
+            (0, "inspect-swarm-abc123\n", ""),
+            (
+                0,
+                f"{CONTAINER} agent_coder\n0123456789ab agent_reviewer\nfedcba987654 default\n",
+                "",
+            ),
+        )
         control = await DockerContainerControl.discover(
-            ["agent_coder", "agent_reviewer"], sandbox_provider=lambda _service: sandbox
+            ["agent_coder", "agent_reviewer"], sandbox_provider=lambda _s: sandbox, runner=runner
         )
         assert control.containers == {"agent_coder": CONTAINER, "agent_reviewer": "0123456789ab"}
-        assert sandbox.calls[0].cmd == ["cat", "/etc/hostname"]
+        assert [call.cmd for call in sandbox.calls] == [["cat", "/etc/hostname"]]
+        assert runner.argv[1][-3] == "label=com.docker.compose.project=inspect-swarm-abc123"
+
+    @pytest.mark.parametrize(
+        ("hostname", "results", "error", "message"),
+        [
+            ("--help", [], ValueError, "invalid container id"),
+            (
+                CONTAINER,
+                [(1, "", "no such object")],
+                ContainerControlError,
+                "docker inspect failed",
+            ),
+            (CONTAINER, [(0, "Bad Project!\n", "")], ValueError, "invalid compose project"),
+            (
+                CONTAINER,
+                [(0, "proj\n", ""), (1, "", "daemon down")],
+                ContainerControlError,
+                "docker ps failed",
+            ),
+            (
+                CONTAINER,
+                [(0, "proj\n", ""), (0, f"{CONTAINER} agent_coder\n", "")],
+                ContainerControlError,
+                "no container for",
+            ),
+        ],
+        ids=["bad-hostname", "inspect-fails", "bad-project", "ps-fails", "service-missing"],
+    )
+    async def test_discovery_failures(
+        self,
+        hostname: str,
+        results: list[tuple[int, str, str]],
+        error: type[Exception],
+        message: str,
+    ) -> None:
+        sandbox = self.discovery_sandbox(hostname)
+        with pytest.raises(error, match=message):
+            await DockerContainerControl.discover(
+                ["agent_coder", "agent_reviewer"],
+                sandbox_provider=lambda _s: sandbox,
+                runner=FakeRunner(*results),
+            )
 
     async def test_run_command(self, monkeypatch: pytest.MonkeyPatch) -> None:
         assert await faults.run_command(["sh", "-c", "echo out; echo err >&2; exit 3"]) == (

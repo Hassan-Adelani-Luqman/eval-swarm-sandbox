@@ -37,6 +37,7 @@ from swarm_harness.models import (
 from swarm_harness.tools.helper_client import HelperCrashedError, SandboxProvider
 
 _CONTAINER_ID: Final = re.compile(r"^[0-9a-f]{12,64}$")
+_PROJECT: Final = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _STATE_FIELDS: Final = ("Status", "Running", "OOMKilled", "ExitCode", "Error", "StartedAt")
 DOCKER_COMMAND_TIMEOUT_S: Final = 60.0
 SIGNAL_EXIT_BASE: Final = 128
@@ -171,14 +172,52 @@ class DockerContainerControl:
         *,
         sandbox_provider: SandboxProvider = sandbox,
         runner: CommandRunner = run_command,
+        docker: str = "docker",
     ) -> Self:
-        """Map services to container IDs. Docker sets each container's hostname to its
-        short ID in a read-only ``/etc/hostname``, so the agent cannot alter it."""
-        containers: dict[str, str] = {}
-        for service in services:
-            result = await sandbox_provider(service).exec(["cat", "/etc/hostname"])
-            containers[service] = result.stdout.strip()
-        return cls(containers, runner=runner)
+        """Map services to container IDs with a single sandbox exec.
+
+        Docker sets each container's hostname to its short ID in a read-only
+        ``/etc/hostname`` (the agent cannot alter it). That ID identifies the compose
+        project, whose containers are then listed with the host's Docker CLI, so every
+        ID is known up front, even for a container that later dies.
+
+        Raises:
+            ValueError: an ID or project name is malformed.
+            ContainerControlError: the Docker CLI failed or a service has no container.
+        """
+        result = await sandbox_provider(services[0]).exec(["cat", "/etc/hostname"])
+        anchor = result.stdout.strip()
+        if not _CONTAINER_ID.fullmatch(anchor):
+            raise ValueError(f"invalid container id from {services[0]!r}: {anchor!r}")
+        project_label = '{{index .Config.Labels "com.docker.compose.project"}}'
+        code, stdout, stderr = await runner([docker, "inspect", "--format", project_label, anchor])
+        project = stdout.strip()
+        if code != 0:
+            raise ContainerControlError(f"docker inspect failed: {stderr.strip()}")
+        if not _PROJECT.fullmatch(project):
+            raise ValueError(f"invalid compose project name: {project!r}")
+        code, stdout, stderr = await runner(
+            [
+                docker,
+                "ps",
+                "--all",
+                "--filter",
+                f"label=com.docker.compose.project={project}",
+                "--format",
+                '{{.ID}} {{.Label "com.docker.compose.service"}}',
+            ]
+        )
+        if code != 0:
+            raise ContainerControlError(f"docker ps failed: {stderr.strip()}")
+        found: dict[str, str] = {}
+        for line in stdout.splitlines():
+            container_id, _, service = line.partition(" ")
+            if service.strip():
+                found[service.strip()] = container_id.strip()
+        missing = [service for service in services if service not in found]
+        if missing:
+            raise ContainerControlError(f"no container for {missing} in project {project!r}")
+        return cls({service: found[service] for service in services}, runner=runner, docker=docker)
 
     @property
     def containers(self) -> dict[str, str]:
