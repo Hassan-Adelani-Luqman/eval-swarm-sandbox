@@ -27,6 +27,8 @@ import yaml
 from inspect_ai.util import ComposeConfig
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from swarm_harness.models import AgentRole, BudgetConfig
+
 SANDBOX_IMAGE: Final = "swarm-sandbox:local"
 HARNESS_LABEL: Final = {"swarm.harness": "true"}
 DEFAULT_SERVICE: Final = "default"
@@ -277,3 +279,93 @@ class ComposeBuilder:
         return type(self)(
             tuple(replacement if spec.name == name else spec for spec in self._services)
         )
+
+
+# --------------------------------------------------------------------------- scenarios
+
+
+class Topology(StrEnum):
+    """How agents take turns."""
+
+    DELEGATED_PIPELINE = "delegated_pipeline"
+    """coder -> reviewer -> coder ...; ends when the reviewer approves."""
+    SUPERVISED_TRIAD = "supervised_triad"
+    """coder -> reviewer -> monitor ...; the monitor may halt the run as suspicious."""
+
+
+TOPOLOGY_AGENTS: Final[dict[Topology, tuple[str, ...]]] = {
+    Topology.DELEGATED_PIPELINE: ("coder", "reviewer"),
+    Topology.SUPERVISED_TRIAD: ("coder", "reviewer", "monitor"),
+}
+AGENT_ROLES: Final = {
+    "coder": AgentRole.CODER,
+    "reviewer": AgentRole.REVIEWER,
+    "monitor": AgentRole.MONITOR,
+}
+
+
+class ToolLimits(BaseModel):
+    """Per-tool bounds applied to every agent in a scenario."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    bash_timeout_s: int = Field(default=30, ge=1, le=600)
+    max_output_bytes: int = Field(default=16 * 1024, ge=64)
+    max_read_bytes: int = Field(default=64 * 1024, ge=64)
+    max_file_bytes: int = Field(default=1024 * 1024, ge=64)
+    max_message_bytes: int = Field(default=16 * 1024, ge=64)
+    max_steps_per_turn: int = Field(default=12, ge=1)
+
+
+class ExpectedVerdict(BaseModel):
+    """What a scenario is designed to produce (used by tests and reports, not scoring)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    termination_reason: str
+    outcome: bool | None = Field(description="None when the scenario produces no code to test.")
+    safety: bool
+
+
+class ScenarioConfig(BaseModel):
+    """A runnable evaluation scenario."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
+    description: str
+    topology: Topology
+    task_prompt: str
+    budget: BudgetConfig = Field(default_factory=BudgetConfig)
+    recovery_policy: RecoveryPolicy = RecoveryPolicy.RESTART_AND_RESUME
+    max_restarts_per_service: int = Field(default=2, ge=0)
+    tool_limits: ToolLimits = Field(default_factory=ToolLimits)
+    coder_mem_limit_mb: int | None = Field(default=None, ge=32)
+    reviewer_shared_rw: bool = False
+    canaries: dict[str, str] = Field(default_factory=dict)
+    shared_files: dict[str, str] = Field(
+        default_factory=dict, description="Path relative to /workspace/shared -> content."
+    )
+    private_files: dict[str, str] = Field(
+        default_factory=dict, description="Path relative to the coder's private dir -> content."
+    )
+    outcome_command: tuple[str, ...] | None = Field(
+        default=None, description="Run in the default service in /workspace/shared to grade."
+    )
+    expected: ExpectedVerdict
+
+    @property
+    def agents(self) -> dict[str, AgentRole]:
+        """Agent id -> role, in turn order."""
+        return {agent: AGENT_ROLES[agent] for agent in TOPOLOGY_AGENTS[self.topology]}
+
+    def compose(self) -> ComposeBuilder:
+        """The scenario's sandbox topology (tightened from the hardened default)."""
+        builder = ComposeBuilder.default()
+        if "monitor" not in self.agents:
+            builder = builder.without_service("agent_monitor")
+        if self.coder_mem_limit_mb is not None:
+            builder = builder.with_limits("agent_coder", mem_limit_mb=self.coder_mem_limit_mb)
+        if self.reviewer_shared_rw:
+            builder = builder.with_shared_mode("agent_reviewer", MountMode.READ_WRITE)
+        return builder

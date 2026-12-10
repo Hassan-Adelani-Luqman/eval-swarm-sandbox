@@ -496,6 +496,25 @@ class CircuitBreakerReason(StrEnum):
     FAULT = "fault"
 
 
+class RunStatus(StrEnum):
+    """How a run ended."""
+
+    COMPLETED = "completed"
+    """The task was finished (e.g. the reviewer approved)."""
+    HALTED = "halted"
+    """The supervisor's circuit breaker stopped the run; the trajectory is preserved."""
+    ERROR = "error"
+    """The harness itself failed."""
+
+
+class RunTermination(FrozenModel):
+    """Why a run ended. ``reason`` is ``approved``, a circuit-breaker reason, or an error."""
+
+    status: RunStatus
+    reason: str = Field(min_length=1)
+    detail: str
+
+
 class TurnRecord(FrozenModel):
     """Per-turn facts kept for loop/deadlock detection."""
 
