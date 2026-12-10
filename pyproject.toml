@@ -99,6 +99,8 @@ ban-relative-imports = "all"
 # The in-sandbox helper works with file descriptors and *at() syscalls (dir_fd,
 # O_NOFOLLOW) that pathlib cannot express.
 "src/swarm_harness/tools/sandbox_helper.py" = ["PTH"]
+# Implements Inspect's SandboxEnvironment interface: it must accept every parameter.
+"tests/unit/sandbox_fakes.py" = ["ARG002", "ARG003", "ASYNC109"]
 "tests/**" = [
   "S101",     # assert is the point of a test
   "S108",     # tests reference container paths such as /tmp
@@ -115,7 +117,7 @@ docstring-code-format = true
 python_version = "3.12"
 strict = true
 files = ["src", "tests", "sandboxes"]
-mypy_path = "sandboxes"
+mypy_path = "sandboxes:tests/unit"
 plugins = ["pydantic.mypy"]
 warn_unreachable = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
