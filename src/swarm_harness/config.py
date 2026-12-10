@@ -40,6 +40,15 @@ DEFAULT_COMPOSE_FILE: Final = Path(__file__).resolve().parents[2] / "sandboxes" 
 """The checked-in canonical topology (present in a source checkout)."""
 
 
+class RecoveryPolicy(StrEnum):
+    """What to do when a container fault (OOM kill, crash, timeout) interrupts a run."""
+
+    FAIL_FAST_PRESERVE = "fail_fast_preserve"
+    """Halt cleanly, preserving the partial trajectory, and score it as an error."""
+    RESTART_AND_RESUME = "restart_and_resume"
+    """Restart the failed service (bounded attempts) and resume from the last checkpoint."""
+
+
 class MountMode(StrEnum):
     """Access mode of the shared workspace mount inside a service."""
 
