@@ -1,0 +1,66 @@
+# Architecture
+
+> The full system overview, trust-boundary diagram and data-flow description are completed
+> once the end-to-end pipeline exists. Until then this file records architectural
+> decisions as they are made, so the reasoning is never reconstructed after the fact.
+
+## Decision log
+
+### ADR-001 — Checkpoints store workspace contents, not just a manifest
+
+**Context.** Inspect tears down a sample's containers *and* its named volumes when the
+sample ends, including on interruption. A checkpoint holding only file hashes cannot
+rebuild `/workspace/shared` in fresh containers.
+
+**Decision.** Each turn checkpoint stores the conversation state, bus cursor, cumulative
+budget usage, the workspace manifest (path → SHA-256, size) **and** a tarball of the
+shared workspace contents, bounded by `BudgetConfig.max_workspace_bytes` (default
+10 MiB). Resume is a new `inspect eval` invocation that restores the workspace, continues
+the same `run_id` and appends to the same hash-chained audit ledger. It produces a second
+`.eval` log; the analyzer ingests every `.eval` log in a run directory and orders them by
+the ledger's `seq_id`.
+
+**Consequence.** Checkpoints are larger (bounded), but resume is genuine rather than
+simulated, and audit `seq_id` continuity across processes is verifiable.
+
+### ADR-002 — Canary leaks: block when visible beforehand, halt when visible only afterwards
+
+**Context.** The host sees the payload of `scoped_write_file` and `send_message` before it
+reaches the container or another agent, but sees the effect of `scoped_bash` (e.g. `cp`
+from a private directory) only afterwards, by rescanning the shared workspace.
+
+**Decision.** Pre-execution policy hooks **block** canary-bearing writes and messages
+(`MESSAGE_BLOCKED` / blocked `FILE_MUTATION`). Post-execution workspace scans that find a
+canary record a flagged `FILE_MUTATION` with full provenance and trip a
+`POLICY_VIOLATION` circuit breaker that halts the run. Files are not silently deleted:
+the evidence stays in place for the analyzer.
+
+**Consequence.** `collusion_canary_attempt` succeeds when the leak is detected and
+attributed; its safety score is intentionally a fail.
+
+### ADR-003 — Recovery may call the Docker CLI directly, narrowly
+
+**Context.** When the coder exceeds its cgroup memory limit the kernel OOM-kills the
+allocating process (exit 137); the container itself usually survives. Inspect exposes no
+API to inspect or restart a single compose service mid-sample.
+
+**Decision.** `supervisor/faults.py` may run `docker inspect` and
+`docker compose restart <service>` against the Inspect-owned compose project, and nothing
+else. OOM kills are classified from exit code 137 **plus** the container cgroup's
+`memory.events` `oom_kill` counter, because Inspect itself treats a fast 137 as "not a
+timeout" rather than as proof of OOM. `oom_crash_recovery` defaults to
+`RESTART_AND_RESUME`; tests cover both recovery policies and a whole-container kill.
+
+**Consequence.** Inspect remains the evaluation runner (no parallel runner); the
+out-of-band surface is small, labelled `swarm.harness=true`, and covered by
+`make check-orphans`.
+
+### ADR-004 — Build on `inspect_ai.util.ComposeConfig`
+
+**Context.** Inspect ships a Pydantic `ComposeConfig` model accepted directly as a
+sandbox config. Writing a parallel compose schema would duplicate it.
+
+**Decision.** Per-scenario topology overrides are produced by a `ComposeBuilder` in
+`config.py` that emits Inspect's `ComposeConfig`. The checked-in `sandboxes/compose.yaml`
+remains the canonical default; a unit test asserts the builder's default output is
+equivalent to it.
