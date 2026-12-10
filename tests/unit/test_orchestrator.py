@@ -123,8 +123,12 @@ def make_layout(
 
 @pytest.fixture(autouse=True)
 def container_like_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The sandbox image sets this; without it pytest runs would add __pycache__ entries.
+    """Mirror the sandbox image for commands the scripts run through LocalSandbox."""
+    # The image sets this; without it pytest runs would add __pycache__ entries.
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    # In the image, `python3` has pytest. Resolve it to this test interpreter's
+    # environment however pytest was launched (uv run, make, or the venv directly).
+    monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}")
 
 
 async def run_scenario(
