@@ -19,6 +19,7 @@ dependencies = [
   "structlog>=26.1,<27",
   "fastapi>=0.166,<0.167",
   "uvicorn>=0.56,<0.57",
+  "pyyaml>=6.0.4,<7",
 ]
 
 [project.optional-dependencies]
@@ -39,6 +40,7 @@ dev = [
   "httpx>=0.29,<0.30",
   "ruff>=0.17.6,<0.18",
   "mypy>=2.4,<3",
+  "types-pyyaml>=6.0.12,<7",
 ]
 
 [build-system]
