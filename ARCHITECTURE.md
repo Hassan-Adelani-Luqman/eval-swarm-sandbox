@@ -124,3 +124,89 @@ mandatory, so oversized payloads are never scanned and no copy of them is kept. 
 fail closed: a policy that raises blocks the message. Blocked messages are stored as a
 SHA-256 hash, a size and a redacted copy, so the audit trail never becomes a second
 copy of a leaked canary.
+
+### ADR-007 — One in-sandbox helper; tools bound by closure; auditor-run hashing
+
+**Context.** File tools have to resolve symlinks *inside* the target container
+(FR-2.3). Workspace hashes must be trustworthy (FR-2.4), and command output and
+background processes must stay bounded (FR-6.1.6). Unit tests must run without Docker.
+
+**Decision.**
+- **One helper.** All container-side work is done by
+  `tools/sandbox_helper.py`, which uses only the standard library. It runs as
+  `python3 -I -c <source>`, takes a JSON request and returns a JSON response.
+  - The host sends the helper's source with every call, so the code inside the
+    container is always exactly the version that was tested.
+  - `-I` (isolated mode) means a `json.py` planted in the workspace cannot hijack it.
+  - The same file is imported on the host, where unit tests call its operations
+    directly. A `LocalSandbox` test double runs the shipped source as real processes.
+- **Paths are checked in two layers.**
+  - A lexical check on the host rejects malformed paths and `..` escapes before
+    anything reaches a container.
+  - Inside the container, `realpath` is checked against the allowed roots, and the
+    file is then opened by walking each component from the root with `O_NOFOLLOW`. A
+    symlink swapped in after the check makes the operation fail instead of escaping.
+    Writes are atomic (temporary file, `fsync`, then rename).
+  - The leak check on writes uses the *container-resolved* path. Without that, a
+    symlink in a private directory pointing into the shared workspace would bypass it.
+- **`run` bounds every command.**
+  - Each command runs in its own session with a deadline.
+  - Each output stream is capped inside the sandbox, and a flood cap kills runaway
+    output; the host never receives more than the per-stream limit.
+  - The process group is killed when the command returns, so background jobs do not
+    outlive the call. A process that calls `setsid` can escape; the `procs` operation
+    exists to detect that.
+- **Audit operations run as a separate identity.** Manifests, scans, archives and the
+  OOM counter read run as the auditor identity (UID 10000). An agent's processes
+  (another UID, no `CAP_SYS_PTRACE`) cannot trace or signal it, so they cannot tamper
+  with recorded hashes. A mutating tool call holds the workspace lock across the
+  operation *and* the manifest refresh that follows, so each change is attributed to
+  exactly one call.
+- **Tools are bound by closure.** Each tool is created with an `AgentToolContext` that
+  fixes the identity, service, allowed roots and bus endpoint. The model supplies only
+  the operation's arguments. Every call is recorded as `TOOL_CALL`, then any
+  `FILE_MUTATION`s, then `TOOL_RESULT`. Arguments are canary-redacted in the ledger;
+  the loop detector uses a digest of the raw arguments.
+
+**Verified live (throwaway Inspect probe, real hardened containers).**
+- Files the coder creates have mode `660`, and directories `2770 coder:swarmshared`.
+- The reviewer reads the coder's files; its write fails with `EROFS`.
+- A command timeout fires at its deadline.
+- After a backgrounded `sleep 300`, only the container's own `sleep infinity` remains.
+- A 700 MiB allocation is classified as `oom_killed` from the cgroup counter, and
+  Docker separately reports `OOMKilled: true` while the container keeps running.
+- `cp` of the canary into the shared workspace halts the run as `policy_violation`.
+
+### ADR-008 — Typed fault classification; supervisor never raises into tools
+
+**Decision.**
+- **Faults are classified from typed signals, not error text.**
+  - `SandboxUnavailableError` → `container_exited`.
+  - `SandboxTimeoutError` → `unresponsive`, because the exec backstop only fires when
+    the sandbox has stopped responding.
+  - The helper's `timed_out` flag → `timeout`: the command hit its deadline and its
+    process group was killed, but the container is healthy.
+  - A rise in the cgroup `oom_kill` counter → `oom_killed`. Without the counter rise,
+    exit 137 is just a SIGKILL.
+  - A helper killed before it could reply is checked against the counter afterwards.
+- **Recovery policy.**
+  - `FAIL_FAST_PRESERVE` halts on any container fault.
+  - `RESTART_AND_RESUME` continues after a command timeout (nothing to restart).
+    Otherwise it restarts the service via `docker restart`, by container ID, up to
+    `max_restarts_per_service` times, then halts. Container IDs come from the read-only
+    `/etc/hostname` and are validated before use as CLI arguments.
+  - Each fault produces a `FAULT_DETECTED` event (with `docker inspect` state) and a
+    `RECOVERY_ACTION` event.
+- **Supervisor.**
+  - It enforces every `BudgetConfig` cap at turn and tool boundaries. The first
+    circuit-breaker trip wins and is recorded once.
+  - It never raises into a tool: a halted run makes `admit_tool` deny further calls,
+    which keeps the partial trajectory intact.
+  - `LOOP_DETECTED` fires after `loop_window_turns` consecutive turns that leave the
+    shared workspace unchanged. The evidence records ping-pong handoffs and/or repeated
+    identical tool calls. The loop window and every counter are carried in checkpoints,
+    so detection spans a resume.
+- **Checkpoints.** The workspace archive is written first, then `checkpoint.json`, each
+  as temporary file, `fsync`, rename and directory `fsync`. Archives are deterministic
+  (normalised owner and mtime, gzip `mtime=0`) and SHA-256-checked on load.
+  `validate_against_ledger` refuses a checkpoint whose head record is not in the ledger.
