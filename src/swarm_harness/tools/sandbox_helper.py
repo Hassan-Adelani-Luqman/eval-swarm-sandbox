@@ -26,24 +26,30 @@ Security properties (see THREAT_MODEL.md):
   ``procs`` operation exists so the host can detect them.
 """
 
-import base64
-import contextlib
+from __future__ import annotations
+
+# Imports are deliberately minimal and lazy: the helper starts once per tool call, and in
+# a 1-CPU sandbox every module imported at startup costs measurable latency. Archive and
+# process modules are imported inside the operations that need them; base64 goes through
+# the C-level binascii (the base64 module pulls in re); typing is never imported at run
+# time (annotations are strings).
+import binascii
 import errno
-import gzip
 import hashlib
-import io
 import json
 import os
-import selectors
-import signal
 import stat
-import subprocess
 import sys
-import tarfile
-import tempfile
-import time
-from collections.abc import Callable
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    import subprocess
+    import tarfile
+    from collections.abc import Callable
+    from typing import Any
+
+    Request = dict[str, Any]
+    Response = dict[str, Any]
 
 PROTOCOL_VERSION = 1
 UMASK = 0o007
@@ -57,9 +63,6 @@ _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _DRAIN_GRACE_S = 0.2
 _KILL_WAIT_S = 2.0
 _CMDLINE_LIMIT = 512
-
-Request = dict[str, Any]
-Response = dict[str, Any]
 
 
 class GuardError(Exception):
@@ -185,7 +188,12 @@ def _sha256_fd(fd: int) -> str:
 
 
 def _b64(data: bytes) -> str:
-    return base64.b64encode(data).decode("ascii")
+    return binascii.b2a_base64(data, newline=False).decode("ascii")
+
+
+def _unb64(text: str) -> bytes:
+    """Strict base64 decoding (rejects characters outside the alphabet)."""
+    return binascii.a2b_base64(text, strict_mode=True)
 
 
 # --------------------------------------------------------------------------- file operations
@@ -249,7 +257,7 @@ def op_write(request: Request) -> Response:
     expected = request.get("expected_resolved")
     if expected is not None and resolved != expected:
         raise GuardError(f"resolution of {request['path']!r} changed between check and write")
-    content = base64.b64decode(request["content_b64"], validate=True)
+    content = _unb64(request["content_b64"])
     parent, name = walk_to_parent(root, resolved, create=True)
     try:
         previous = _existing_file_digest(name, parent, resolved)
@@ -365,25 +373,19 @@ def _archive_token(request: Request) -> str:
     return token
 
 
-def op_archive(request: Request) -> Response:
-    """Write a deterministic ``.tar.gz`` of ``root`` to a private temporary file.
+def _build_archive(root: str, entries: list[dict[str, Any]]) -> tuple[bytes, int]:
+    """Deterministic ``.tar.gz`` of ``entries``: normalised owner/mtime, gzip mtime 0."""
+    import gzip  # noqa: PLC0415 - lazy: only archive operations need it
+    import io  # noqa: PLC0415
+    import tarfile  # noqa: PLC0415
 
-    Ownership and timestamps are normalised so identical trees give identical bytes.
-    Returns a token for chunked transfer with ``fetch`` and cleanup with ``discard``.
-    """
-    manifest = op_manifest(request)
-    if not manifest["complete"]:
-        raise BadRequestError("workspace exceeds the archive file-count or size limit")
-    root = manifest["root"]
-    tmp_dir = request.get("tmp_dir", "/tmp")  # noqa: S108 - sandbox tmpfs
-    fd, token = tempfile.mkstemp(prefix=ARCHIVE_PREFIX, suffix=".tar.gz", dir=tmp_dir)
+    buffer = io.BytesIO()
     archived = 0
     with (
-        os.fdopen(fd, "wb") as handle,
-        gzip.GzipFile(fileobj=handle, mode="wb", mtime=0) as compressed,
+        gzip.GzipFile(fileobj=buffer, mode="wb", mtime=0) as compressed,
         tarfile.open(fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT) as tar,
     ):
-        for entry in manifest["entries"]:
+        for entry in entries:
             if entry["type"] not in ("file", "symlink"):
                 continue
             info = tarfile.TarInfo(entry["path"])
@@ -397,16 +399,36 @@ def op_archive(request: Request) -> Response:
                     info.size, info.mode = os.fstat(file_fd).st_size, FILE_MODE
                     tar.addfile(info, source)
             archived += 1
-    digest = hashlib.sha256()
-    with open(token, "rb") as archive:
-        while chunk := archive.read(_CHUNK):
-            digest.update(chunk)
-    return {
-        "token": token,
-        "size": os.path.getsize(token),
-        "sha256": digest.hexdigest(),
+    return buffer.getvalue(), archived
+
+
+def op_archive(request: Request) -> Response:
+    """Archive ``root`` deterministically and return it together with its manifest.
+
+    Ownership and timestamps are normalised so identical trees give identical bytes.
+    Archives up to ``inline_max_bytes`` are returned inline (one round trip); larger ones
+    are written to a private temporary file and returned as a token for chunked
+    ``fetch`` and ``discard``.
+    """
+    import tempfile  # noqa: PLC0415 - lazy: only archive operations need it
+
+    manifest = op_manifest(request)
+    if not manifest["complete"]:
+        raise BadRequestError("workspace exceeds the archive file-count or size limit")
+    data, archived = _build_archive(manifest["root"], manifest["entries"])
+    response: Response = {
+        "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
         "entry_count": archived,
+        "manifest": manifest,
     }
+    if len(data) <= int(request.get("inline_max_bytes", 0)):
+        return response | {"content_b64": _b64(data)}
+    tmp_dir = request.get("tmp_dir", "/tmp")  # noqa: S108 - sandbox tmpfs
+    fd, token = tempfile.mkstemp(prefix=ARCHIVE_PREFIX, suffix=".tar.gz", dir=tmp_dir)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+    return response | {"token": token}
 
 
 def op_fetch(request: Request) -> Response:
@@ -426,7 +448,11 @@ def op_discard(request: Request) -> Response:
     return {}
 
 
-def _restore_filter(skipped: list[str]) -> Callable[[tarfile.TarInfo, str], tarfile.TarInfo | None]:
+def _restore_filter(
+    skipped: list[str],
+) -> Callable[[tarfile.TarInfo, str], tarfile.TarInfo | None]:
+    import tarfile  # noqa: PLC0415 - lazy: only restores need it
+
     def accept(member: tarfile.TarInfo, destination: str) -> tarfile.TarInfo | None:
         try:
             safe = tarfile.data_filter(member, destination)
@@ -444,16 +470,22 @@ def _restore_filter(skipped: list[str]) -> Callable[[tarfile.TarInfo, str], tarf
 
 def op_extract(request: Request) -> Response:
     """Restore an archive into an EMPTY ``root`` using the ``data`` extraction filter."""
+    import io  # noqa: PLC0415 - lazy: only restores need it
+    import tarfile  # noqa: PLC0415
+
     root = os.path.realpath(request["root"])
     if os.listdir(root):
         raise BadRequestError(f"refusing to restore into non-empty {root!r}")
-    data = base64.b64decode(request["archive_b64"], validate=True)
+    data = _unb64(request["archive_b64"])
     skipped: list[str] = []
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
-        members = tar.getmembers()
-        if len(members) > int(request["max_files"]):
-            raise BadRequestError("archive has more members than allowed")
-        tar.extractall(root, filter=_restore_filter(skipped))  # noqa: S202 - data filter applied
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+            members = tar.getmembers()
+            if len(members) > int(request["max_files"]):
+                raise BadRequestError("archive has more members than allowed")
+            tar.extractall(root, filter=_restore_filter(skipped))  # noqa: S202 - data filter
+    except tarfile.TarError as exc:
+        raise BadRequestError(f"invalid archive: {exc}") from exc
     return {"restored": len(members) - len(skipped), "skipped": skipped}
 
 
@@ -510,8 +542,12 @@ def op_procs(request: Request) -> Response:
 
 
 def _kill_group(process: subprocess.Popen[bytes]) -> None:
-    with contextlib.suppress(ProcessLookupError):
+    import signal  # noqa: PLC0415 - lazy: only run needs it
+
+    try:
         os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return  # the whole group has already exited
 
 
 class _Capture:
@@ -540,6 +576,9 @@ def _pump(
     process: subprocess.Popen[bytes], capture: _Capture, deadline: float
 ) -> tuple[bool, bool]:
     """Read output until EOF, deadline or flood. Returns ``(timed_out, flooded)``."""
+    import selectors  # noqa: PLC0415 - lazy: only run needs it
+    import time  # noqa: PLC0415
+
     exited_at: float | None = None
     with selectors.DefaultSelector() as selector:
         for fd in capture.names:
@@ -570,6 +609,9 @@ def op_run(request: Request) -> Response:
     the process group is killed. When the main process exits, the group (including
     any background jobs) is killed after a short drain grace period.
     """
+    import subprocess  # noqa: PLC0415 - lazy: only run needs it
+    import time  # noqa: PLC0415
+
     timeout_s = float(request["timeout_s"])
     limit = int(request["max_output_bytes"])
     flood_cap = int(request["flood_cap_bytes"])
@@ -653,7 +695,7 @@ def handle(raw: bytes) -> Response:
     except OSError as exc:
         message = exc.strerror or str(exc)
         return {"ok": False, "error_kind": "os_error", "error": message, "errno": exc.errno}
-    except (BadRequestError, KeyError, TypeError, ValueError, tarfile.TarError) as exc:
+    except (BadRequestError, KeyError, TypeError, ValueError) as exc:
         message = f"{type(exc).__name__}: {exc}"
         return {"ok": False, "error_kind": "bad_request", "error": message, "errno": None}
 

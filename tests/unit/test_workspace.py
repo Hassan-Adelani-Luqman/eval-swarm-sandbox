@@ -165,8 +165,10 @@ class TestArchive:
         (shared / "pkg" / "mod.py").write_text("print('hi')\n" * 20)
         (shared / "notes").write_text("n")
         source = tracker(shared)
-        data = await source.archive(helper, tmp_dir=str(tmp_path))
+        snapshot = await source.archive(helper, tmp_dir=str(tmp_path))
+        data = snapshot.data
         assert not list(tmp_path.glob("swarm-archive-*")), "archive temp file not discarded"
+        assert [entry.path for entry in snapshot.manifest.entries] == ["notes", "pkg/mod.py"]
 
         target_root = tmp_path / "restored"
         target_root.mkdir()
@@ -176,6 +178,25 @@ class TestArchive:
         before = await source.snapshot(helper)
         after = await target.snapshot(helper)
         assert before.entries == after.entries
+
+    async def test_small_archives_arrive_inline_in_one_call(
+        self, shared: Path, tmp_path: Path, sandbox: LocalSandbox, helper: SandboxHelper
+    ) -> None:
+        (shared / "a.py").write_text("a")
+        snapshot = await tracker(shared).archive(helper, tmp_dir=str(tmp_path))
+        assert sandbox.helper_ops() == ["archive"]
+        assert snapshot.manifest.file_count == 1
+        assert not list(tmp_path.glob("swarm-archive-*"))
+
+    def test_adopt_diffs_and_replaces_the_latest_manifest(self, shared: Path) -> None:
+        workspace = tracker(shared)
+        manifest = WorkspaceManifest(
+            root=str(shared),
+            entries=(WorkspaceEntry(path="x", type="file", size=1, sha256=HASH_A),),
+        )
+        assert [c.action for c in workspace.adopt(manifest)] == ["create"]
+        assert workspace.latest == manifest
+        assert workspace.adopt(manifest) == []
 
     async def test_tampered_transfer_is_detected_and_temp_file_discarded(
         self, shared: Path, tmp_path: Path, sandbox: LocalSandbox, helper: SandboxHelper

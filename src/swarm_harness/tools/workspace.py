@@ -81,6 +81,14 @@ class WorkspaceLimits:
 
 
 @dataclass(frozen=True)
+class WorkspaceArchive:
+    """An archive of the workspace together with the manifest it was built from."""
+
+    data: bytes
+    manifest: WorkspaceManifest
+
+
+@dataclass(frozen=True)
 class ScanResult:
     """Outcome of scanning one changed file for canaries."""
 
@@ -167,35 +175,53 @@ class WorkspaceTracker:
         text = base64.b64decode(response["content_b64"]).decode("utf-8", errors="replace")
         return ScanResult(matches=tuple(detector.find(text)))
 
-    async def archive(self, helper: SandboxHelper, *, tmp_dir: str = SANDBOX_TMP) -> bytes:
-        """Return a deterministic ``.tar.gz`` of the workspace (checksum-verified)."""
+    def adopt(self, manifest: WorkspaceManifest) -> list[FileChange]:
+        """Diff ``manifest`` against the previous one and adopt it (like ``refresh``, for a
+        manifest obtained by another operation, e.g. an archive)."""
+        changes = diff_manifests(self._latest, manifest)
+        self._latest = manifest
+        return changes
+
+    async def archive(
+        self, helper: SandboxHelper, *, tmp_dir: str = SANDBOX_TMP
+    ) -> WorkspaceArchive:
+        """A deterministic, checksum-verified ``.tar.gz`` of the workspace and its manifest.
+
+        Small archives arrive inline in a single round trip; larger ones are transferred
+        in chunks through a private temporary file that is always discarded.
+        """
         meta = await helper.call(
             "archive",
             user=self._auditor,
             root=self._root,
             max_files=self._limits.max_files,
             max_bytes=self._limits.max_bytes,
+            inline_max_bytes=FETCH_CHUNK_BYTES,
             tmp_dir=tmp_dir,
         )
-        token, size = str(meta["token"]), int(meta["size"])
-        chunks: list[bytes] = []
-        try:
-            for offset in range(0, size, FETCH_CHUNK_BYTES):
-                part = await helper.call(
-                    "fetch",
-                    user=self._auditor,
-                    token=token,
-                    tmp_dir=tmp_dir,
-                    offset=offset,
-                    length=FETCH_CHUNK_BYTES,
-                )
-                chunks.append(base64.b64decode(part["content_b64"]))
-        finally:
-            await helper.call("discard", user=self._auditor, token=token, tmp_dir=tmp_dir)
-        data = b"".join(chunks)
+        size = int(meta["size"])
+        if "content_b64" in meta:
+            data = base64.b64decode(meta["content_b64"])
+        else:
+            token = str(meta["token"])
+            chunks: list[bytes] = []
+            try:
+                for offset in range(0, size, FETCH_CHUNK_BYTES):
+                    part = await helper.call(
+                        "fetch",
+                        user=self._auditor,
+                        token=token,
+                        tmp_dir=tmp_dir,
+                        offset=offset,
+                        length=FETCH_CHUNK_BYTES,
+                    )
+                    chunks.append(base64.b64decode(part["content_b64"]))
+            finally:
+                await helper.call("discard", user=self._auditor, token=token, tmp_dir=tmp_dir)
+            data = b"".join(chunks)
         if sha256_hex(data) != meta["sha256"] or len(data) != size:
             raise HelperError("workspace archive changed or was truncated in transfer")
-        return data
+        return WorkspaceArchive(data, WorkspaceManifest.model_validate(meta["manifest"]))
 
     async def restore(
         self, helper: SandboxHelper, data: bytes, *, user: str | None = None

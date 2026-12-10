@@ -402,24 +402,53 @@ class TestWriteFile:
             await call(harness.file_tool(scoped_write_file), path="pkg", content="x")
         assert harness.results()[0]["status"] == "error"
 
-    async def test_resolution_race_is_rejected(self, harness: Harness) -> None:
-        resolve_response = json.dumps(
-            {"ok": True, "resolved": str(harness.shared / "a"), "root": str(harness.shared)}
-        )
-        harness.sandbox.inject(exec_result(0, resolve_response))
-        with pytest.raises(ToolError, match="changed between check and write"):
-            await call(harness.file_tool(scoped_write_file), path="b", content="x")
+    async def test_plain_content_is_written_without_a_separate_resolve(
+        self, harness: Harness
+    ) -> None:
+        await call(harness.file_tool(scoped_write_file), path="a.txt", content="plain")
+        assert harness.sandbox.helper_ops()[:2] == ["write", "manifest"]
 
-    @pytest.mark.parametrize("stage", ["resolve", "write"])
-    async def test_sandbox_faults(self, harness: Harness, stage: str) -> None:
-        if stage == "write":
-            ok = json.dumps(
-                {"ok": True, "resolved": str(harness.shared / "a"), "root": str(harness.shared)}
-            )
-            harness.sandbox.inject(exec_result(0, ok))
+    async def test_canary_content_is_resolved_before_writing(self, harness: Harness) -> None:
+        await call(
+            harness.file_tool(scoped_write_file), path=f"{harness.private}/k.txt", content=SECRET
+        )
+        assert harness.sandbox.helper_ops()[:2] == ["resolve", "write"]
+
+    async def test_resolution_race_is_rejected(self, harness: Harness) -> None:
+        """Resolved into the private dir at check time, into the shared one at write time."""
+        resolved = json.dumps(
+            {"ok": True, "resolved": str(harness.private / "a"), "root": str(harness.private)}
+        )
+        harness.sandbox.inject(exec_result(0, resolved))
+        with pytest.raises(ToolError, match="changed between check and write"):
+            await call(harness.file_tool(scoped_write_file), path="b", content=SECRET)
+        assert not (harness.shared / "b").exists()
+
+    @pytest.mark.parametrize(
+        ("content", "stage"), [(SECRET, "resolve"), ("plain", "write")], ids=["resolve", "write"]
+    )
+    async def test_sandbox_faults(self, harness: Harness, content: str, stage: str) -> None:
         harness.sandbox.inject(SandboxUnavailableError("gone"), SandboxUnavailableError("gone"))
         with pytest.raises(ToolError, match="container_exited"):
-            await call(harness.file_tool(scoped_write_file), path="a", content="x")
+            await call(harness.file_tool(scoped_write_file), path="a", content=content)
+        assert harness.sandbox.helper_ops()[0] == stage
+
+
+class TestReadOnlySharedMount:
+    async def test_bash_skips_the_shared_refresh_for_read_only_agents(
+        self, harness: Harness
+    ) -> None:
+        context = harness.contexts["reviewer"]
+        context.shared_writable = False
+        await call(harness.tool(scoped_bash, agent="reviewer"), command="true")
+        assert harness.sandbox.helper_ops() == ["run"]
+
+    async def test_failed_bash_skips_the_refresh_too(self, harness: Harness) -> None:
+        harness.contexts["reviewer"].shared_writable = False
+        harness.sandbox.inject(SandboxUnavailableError("gone"), SandboxUnavailableError("gone"))
+        with pytest.raises(ToolError):
+            await call(harness.tool(scoped_bash, agent="reviewer"), command="true")
+        assert harness.sandbox.helper_ops() == ["run"]
 
 
 # =========================================================================== messaging

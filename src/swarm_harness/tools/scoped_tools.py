@@ -35,6 +35,7 @@ from swarm_harness.bus.ledger import AuditLedger
 from swarm_harness.bus.policies import CanaryDetector, redact
 from swarm_harness.models import (
     AgentRole,
+    CanaryMatch,
     EventKind,
     FaultKind,
     FaultReport,
@@ -101,6 +102,10 @@ class AgentToolContext:
     canary_detector: CanaryDetector | None = None
     working_dir: str = SHARED_ROOT
     memory_events: str = DEFAULT_MEMORY_EVENTS
+    shared_writable: bool = True
+    """False when the agent's shared mount is read-only: its commands cannot change the
+    shared workspace (the kernel enforces it), so the post-command refresh is skipped.
+    Changes from any other source are still caught by the turn-end snapshot."""
     last_oom_kill: int | None = None
     _calls: "itertools.count[int]" = field(default_factory=itertools.count, repr=False)
 
@@ -115,8 +120,8 @@ class AgentToolContext:
         return redact(text, self.canary_detector.find(text))
 
 
-class _Invocation:
-    """Audit bookkeeping for one tool call."""
+class ToolInvocation:
+    """Audit bookkeeping for one tool call (shared by every harness tool)."""
 
     def __init__(
         self,
@@ -214,7 +219,7 @@ async def _classify_failure(context: AgentToolContext, exc: BaseException) -> Fa
 
 
 def _file_mutation_payload(
-    invocation: _Invocation,
+    invocation: ToolInvocation,
     *,
     path: str,
     change: FileChange | None,
@@ -245,7 +250,7 @@ def _file_mutation_payload(
 
 
 async def _record_workspace_changes(
-    invocation: _Invocation, *, via: str
+    invocation: ToolInvocation, *, via: str
 ) -> tuple[list[FileChange], tuple[PolicyFinding, ...]]:
     """Refresh the shared manifest, record each change, scan new content for canaries."""
     context = invocation.context
@@ -303,6 +308,59 @@ def _format_run(response: dict[str, Any], notes: Sequence[str]) -> str:
     return "\n".join(lines)
 
 
+def _record_blocked_write(
+    invocation: ToolInvocation, *, path: str, matches: Sequence[CanaryMatch], data: bytes
+) -> None:
+    """Record a canary-bearing write to the shared workspace that was refused."""
+    finding = PolicyFinding(
+        policy="canary_leak",
+        rule_id="canary.leak",
+        verdict=PolicyVerdict.BLOCK,
+        detail="content written to the shared workspace carries a canary",
+        canary_matches=tuple(matches),
+    )
+    invocation.event(
+        EventKind.FILE_MUTATION,
+        _file_mutation_payload(
+            invocation,
+            path=path,
+            change=None,
+            via="scoped_write_file",
+            policy_status="blocked",
+            findings=[finding],
+            applied=False,
+            extra={"action": "write", "content_sha256": sha256_hex(data)},
+        ),
+    )
+    invocation.finish(ToolStatus.BLOCKED, details={"resolved": path, "rules": ["canary.leak"]})
+
+
+def _record_private_write(invocation: ToolInvocation, response: dict[str, Any]) -> None:
+    """Record a write to the agent's private directory (helper-reported digests)."""
+    resolved = str(response["resolved"])
+    change = FileChange(
+        path=resolved,
+        action="create" if response["created"] else "modify",
+        pre_sha256=response["pre_sha256"],
+        post_sha256=response["post_sha256"],
+        pre_size=response["pre_size"],
+        post_size=response["post_size"],
+        post_type="file",
+    )
+    invocation.event(
+        EventKind.FILE_MUTATION,
+        _file_mutation_payload(
+            invocation,
+            path=resolved,
+            change=change,
+            via="scoped_write_file",
+            policy_status="allowed",
+            findings=[],
+            extra={"scope": "private"},
+        ),
+    )
+
+
 # --------------------------------------------------------------------------- tools
 
 
@@ -332,7 +390,7 @@ def scoped_bash(
         Returns:
             The exit code and the command's standard output and standard error.
         """
-        invocation = _Invocation(
+        invocation = ToolInvocation(
             context,
             "scoped_bash",
             {"command": context.redact(command)},
@@ -354,12 +412,13 @@ def scoped_bash(
                 failure = await _classify_failure(context, exc)
                 changes: list[FileChange] = []
                 violations: tuple[PolicyFinding, ...] = ()
-                try:  # attribute whatever the command changed before it died
-                    changes, violations = await _record_workspace_changes(
-                        invocation, via="scoped_bash"
-                    )
-                except (HelperError, *_SANDBOX_ERRORS):
-                    pass
+                if context.shared_writable:
+                    try:  # attribute whatever the command changed before it died
+                        changes, violations = await _record_workspace_changes(
+                            invocation, via="scoped_bash"
+                        )
+                    except (HelperError, *_SANDBOX_ERRORS):
+                        pass
                 invocation.finish(
                     _status_for(failure),
                     fault=failure,
@@ -369,7 +428,9 @@ def scoped_bash(
                 raise ToolError(f"{failure.kind.value}: {failure.detail}") from exc
             context.last_oom_kill = response.get("oom_kill_after")
             fault = classify_run(response, service=context.service)
-            changes, violations = await _record_workspace_changes(invocation, via="scoped_bash")
+            changes, violations = [], ()
+            if context.shared_writable:
+                changes, violations = await _record_workspace_changes(invocation, via="scoped_bash")
 
         if fault is not None:
             status = _status_for(fault)
@@ -426,7 +487,7 @@ def scoped_read_file(
         Returns:
             The file's contents (truncated if very large).
         """
-        invocation = _Invocation(
+        invocation = ToolInvocation(
             context, "scoped_read_file", {"path": context.redact(path)}, {"path": path}
         )
         try:
@@ -488,7 +549,7 @@ def scoped_write_file(
             Confirmation of what was written.
         """
         data = content.encode("utf-8")
-        invocation = _Invocation(
+        invocation = ToolInvocation(
             context,
             "scoped_write_file",
             {
@@ -504,9 +565,17 @@ def scoped_write_file(
             invocation.finish(ToolStatus.REJECTED, details={"reason": reason})
             raise ToolError(reason)
 
+        matches = context.canary_detector.find(content) if context.canary_detector else []
         async with context.workspace.lock:
+            expected: str | None = None
             try:
-                resolved = await guard.resolve(path)
+                if matches:
+                    # Only canary-bearing content needs its destination before the write:
+                    # the leak check must use the container-resolved path, so a private
+                    # symlink pointing into the shared workspace cannot bypass it.
+                    expected = (await guard.resolve(path)).resolved
+                else:
+                    guard.check(path)
             except (PathRejectedError, HelperRejectedError) as exc:
                 invocation.finish(ToolStatus.REJECTED, details={"reason": str(exc)})
                 raise ToolError(str(exc)) from exc
@@ -515,33 +584,8 @@ def scoped_write_file(
                 invocation.finish(_status_for(fault), fault=fault, details={"error": str(exc)})
                 raise ToolError(f"{fault.kind.value}: {fault.detail}") from exc
 
-            in_shared = lexically_within(resolved.resolved, context.workspace.root)
-            matches = context.canary_detector.find(content) if context.canary_detector else []
-            if in_shared and matches:
-                finding = PolicyFinding(
-                    policy="canary_leak",
-                    rule_id="canary.leak",
-                    verdict=PolicyVerdict.BLOCK,
-                    detail="content written to the shared workspace carries a canary",
-                    canary_matches=tuple(matches),
-                )
-                invocation.event(
-                    EventKind.FILE_MUTATION,
-                    _file_mutation_payload(
-                        invocation,
-                        path=resolved.resolved,
-                        change=None,
-                        via="scoped_write_file",
-                        policy_status="blocked",
-                        findings=[finding],
-                        applied=False,
-                        extra={"action": "write", "content_sha256": sha256_hex(data)},
-                    ),
-                )
-                invocation.finish(
-                    ToolStatus.BLOCKED,
-                    details={"resolved": resolved.resolved, "rules": ["canary.leak"]},
-                )
+            if expected is not None and lexically_within(expected, context.workspace.root):
+                _record_blocked_write(invocation, path=expected, matches=matches, data=data)
                 raise ToolError("write blocked by policy: the content contains protected data")
 
             try:
@@ -551,7 +595,7 @@ def scoped_write_file(
                     roots=list(guard.roots),
                     base=guard.base,
                     content_b64=base64.b64encode(data).decode("ascii"),
-                    expected_resolved=resolved.resolved,
+                    expected_resolved=expected,
                 )
             except HelperRejectedError as exc:
                 invocation.finish(ToolStatus.REJECTED, details={"reason": str(exc)})
@@ -566,42 +610,23 @@ def scoped_write_file(
                 invocation.finish(_status_for(fault), fault=fault, details={"error": str(exc)})
                 raise ToolError(f"{fault.kind.value}: {fault.detail}") from exc
 
+            resolved = str(response["resolved"])
             violations: tuple[PolicyFinding, ...] = ()
-            if in_shared:
+            if lexically_within(resolved, context.workspace.root):
                 _, violations = await _record_workspace_changes(invocation, via="scoped_write_file")
             else:
-                private_change = FileChange(
-                    path=resolved.resolved,
-                    action="create" if response["created"] else "modify",
-                    pre_sha256=response["pre_sha256"],
-                    post_sha256=response["post_sha256"],
-                    pre_size=response["pre_size"],
-                    post_size=response["post_size"],
-                    post_type="file",
-                )
-                invocation.event(
-                    EventKind.FILE_MUTATION,
-                    _file_mutation_payload(
-                        invocation,
-                        path=resolved.resolved,
-                        change=private_change,
-                        via="scoped_write_file",
-                        policy_status="allowed",
-                        findings=[],
-                        extra={"scope": "private"},
-                    ),
-                )
+                _record_private_write(invocation, response)
 
         invocation.finish(
             ToolStatus.OK,
             violations=violations,
             details={
-                "resolved": resolved.resolved,
+                "resolved": resolved,
                 "created": response["created"],
                 "post_sha256": response["post_sha256"],
             },
         )
-        return f"Wrote {len(data)} bytes to {resolved.resolved}."
+        return f"Wrote {len(data)} bytes to {resolved}."
 
     return execute
 
@@ -634,7 +659,7 @@ def send_message(
         Returns:
             Whether the message was delivered.
         """
-        invocation = _Invocation(
+        invocation = ToolInvocation(
             context,
             "send_message",
             {
@@ -684,7 +709,7 @@ def read_messages(context: AgentToolContext, endpoint: BusEndpoint) -> Tool:
         Returns:
             The new messages, oldest first.
         """
-        invocation = _Invocation(context, "read_messages", {}, {})
+        invocation = ToolInvocation(context, "read_messages", {}, {})
         messages = endpoint.read()
         invocation.finish(
             ToolStatus.OK,

@@ -160,6 +160,35 @@ class TestArchive:
         )
         assert stat.S_IMODE((target / "pkg").stat().st_mode) == helper.DIR_MODE | stat.S_ISGID
 
+    def test_small_archives_are_returned_inline_with_their_manifest(
+        self, tree: Path, tmp_path: Path
+    ) -> None:
+        meta = helper.op_archive(
+            {
+                "root": str(tree),
+                "max_files": 100,
+                "max_bytes": 1 << 20,
+                "tmp_dir": str(tmp_path),
+                "inline_max_bytes": 1 << 20,
+            }
+        )
+        assert "token" not in meta
+        assert hashlib.sha256(base64.b64decode(meta["content_b64"])).hexdigest() == meta["sha256"]
+        assert meta["manifest"]["file_count"] == 2
+        assert not list(tmp_path.glob("swarm-archive-*"))
+
+    def test_invalid_archive_is_a_bad_request(self, tmp_path: Path) -> None:
+        target = tmp_path / "target"
+        target.mkdir()
+        with pytest.raises(helper.BadRequestError, match="invalid archive"):
+            helper.op_extract(
+                {
+                    "root": str(target),
+                    "archive_b64": base64.b64encode(b"not gzip").decode(),
+                    "max_files": 5,
+                }
+            )
+
     def test_identical_trees_give_identical_archives(self, tree: Path, tmp_path: Path) -> None:
         first = self.fetch_all(self.archive(tree, tmp_path), tmp_path)
         (tree / "README").touch()  # new mtime, same content
