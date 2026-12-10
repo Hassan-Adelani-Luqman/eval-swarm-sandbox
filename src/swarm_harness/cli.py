@@ -4,14 +4,29 @@ Subcommands (``run``, ``analyze``, ``verify-ledger``, ``cleanup``, ``serve``) ar
 registered as their underlying subsystems land.
 """
 
+import asyncio
+import json
+import os
+import signal
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Annotated
+from types import FrameType
+from typing import Annotated, Any
 
 import typer
+from inspect_ai import eval as inspect_eval
+from inspect_ai.log import EvalLog
 from rich.console import Console
+from rich.table import Table
 
 from swarm_harness import __version__
 from swarm_harness.bus.ledger import LEDGER_FILENAME, verify_audit_chain
+from swarm_harness.cleanup import cleanup_sandboxes
+from swarm_harness.config import RecoveryPolicy
+from swarm_harness.orchestrator.mock_models import MOCK_MODEL
+from swarm_harness.orchestrator.runner import new_run_id, swarm_task
+from swarm_harness.scenarios.registry import SCENARIOS, list_scenarios
 
 app = typer.Typer(
     name="swarm-eval",
@@ -79,6 +94,148 @@ def verify_ledger(
         console.print(f"  head hash:         {result.head_hash}")
         console.print(f"  sqlite mirror:     {result.mirror_status.value}")
     raise typer.Exit(code=0 if result.valid else 1)
+
+
+@contextmanager
+def _sigterm_as_interrupt() -> Iterator[None]:
+    """Turn SIGTERM into KeyboardInterrupt so Inspect tears the sandboxes down cleanly."""
+
+    def interrupt(signum: int, _frame: FrameType | None) -> None:
+        raise KeyboardInterrupt(f"signal {signum}")
+
+    previous = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _print_run(console: Console, log: EvalLog, run_dir: Path) -> None:
+    sample = log.samples[0] if log.samples else None
+    summary: dict[str, Any] = sample.metadata.get("swarm", {}) if sample else {}
+    table = Table(title=f"swarm run {run_dir.name}", show_header=False, title_justify="left")
+    table.add_row("eval status", log.status)
+    if sample is not None and sample.error is not None:
+        table.add_row("error", sample.error.message.splitlines()[-1])
+    if summary:
+        termination = summary["termination"]
+        table.add_row("scenario", f"{summary['scenario']} ({summary['topology']})")
+        table.add_row("termination", f"{termination['status']}: {termination['reason']}")
+        table.add_row("turns", f"{summary['turns']} {summary['turns_per_agent']}")
+        faults = [fault["kind"] for fault in summary["faults"]]
+        recoveries = [action["action"] for action in summary["recovery_actions"]]
+        table.add_row("faults / recovery", f"{faults or '-'} / {recoveries or '-'}")
+        table.add_row("policy", ", ".join(f"{k}={v}" for k, v in summary["policy"].items() if v))
+        table.add_row(
+            "ledger", f"{summary['ledger_events']} events, head {summary['ledger_head_hash'][:16]}"
+        )
+    for score in (sample.scores or {}).values() if sample else []:
+        value = score.value
+        rendered = (
+            ", ".join(f"{k}={v}" for k, v in value.items())
+            if isinstance(value, dict)
+            else str(value)
+        )
+        table.add_row("scores", rendered)
+        table.add_row("matches design", str((score.metadata or {}).get("matches_expected")))
+    console.print(table)
+    console.print(f"artifacts: {run_dir}")
+
+
+@app.command("run")
+def run(
+    scenario: Annotated[
+        str, typer.Option(help="Scenario to run (see list-scenarios).")
+    ] = "collab_patch_success",
+    offline: Annotated[
+        bool,
+        typer.Option(
+            "--offline",
+            help="Replay deterministic scripts through mockllm/model: no API keys, no network.",
+        ),
+    ] = False,
+    model: Annotated[
+        str | None,
+        typer.Option(
+            help="Inspect model for a live run, e.g. anthropic/<model> (or set INSPECT_EVAL_MODEL)."
+        ),
+    ] = None,
+    recovery_policy: Annotated[
+        RecoveryPolicy | None, typer.Option(help="Override the scenario's recovery policy.")
+    ] = None,
+    runs_dir: Annotated[Path, typer.Option(help="Directory for run artifacts.")] = Path("runs"),
+    run_id: Annotated[
+        str | None, typer.Option(help="Run identifier (generated if omitted).")
+    ] = None,
+    resume: Annotated[
+        Path | None, typer.Option(help="Run directory to resume from its latest checkpoint.")
+    ] = None,
+    display: Annotated[str, typer.Option(help="Inspect display mode.")] = "none",
+) -> None:
+    """Run a scenario as an Inspect evaluation inside the hardened sandbox."""
+    if resume is not None:
+        run_dir = resume.resolve()
+        scenario = json.loads((run_dir / "scenario.json").read_text())["name"]
+        runs_dir, run_id = run_dir.parent, run_dir.name
+    if scenario not in SCENARIOS:
+        raise typer.BadParameter(f"unknown scenario {scenario!r}; see list-scenarios")
+    if not offline and model is None and not os.environ.get("INSPECT_EVAL_MODEL"):
+        raise typer.BadParameter("a live run needs --model (or INSPECT_EVAL_MODEL); use --offline")
+    run_id = run_id or new_run_id(scenario)
+    run_dir = runs_dir.resolve() / run_id
+    task = swarm_task(
+        scenario=scenario,
+        offline=offline,
+        run_id=run_id,
+        runs_dir=str(runs_dir.resolve()),
+        recovery_policy=recovery_policy.value if recovery_policy else None,
+        resume=resume is not None,
+    )
+    with _sigterm_as_interrupt():
+        (log,) = inspect_eval(
+            task,
+            model=MOCK_MODEL if offline else model,
+            log_dir=str(run_dir / "logs"),
+            display=display,  # type: ignore[arg-type]
+        )
+    _print_run(Console(highlight=False, soft_wrap=True), log, run_dir)
+    raise typer.Exit(code=0 if log.status == "success" else 1)
+
+
+@app.command("list-scenarios")
+def list_scenarios_command() -> None:
+    """List the built-in scenarios."""
+    table = Table()
+    table.add_column("scenario", no_wrap=True, min_width=max(len(name) for name in SCENARIOS))
+    table.add_column("topology", no_wrap=True)
+    table.add_column("designed verdict", no_wrap=True)
+    table.add_column("description")
+    for config in list_scenarios():
+        table.add_row(
+            config.name,
+            config.topology.value,
+            config.expected.termination_reason,
+            config.description,
+        )
+    Console(soft_wrap=True).print(table)
+
+
+@app.command("cleanup")
+def cleanup(
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Only report what would be removed.")
+    ] = False,
+) -> None:
+    """Remove orphaned sandbox containers and volumes labelled swarm.harness=true."""
+    report = asyncio.run(cleanup_sandboxes(dry_run=dry_run))
+    verb = "would remove" if dry_run else "removed"
+    typer.echo(
+        f"cleanup: {verb} {len(report.containers)} container(s) in {len(report.projects)} "
+        f"project(s) and {len(report.volumes)} volume(s)"
+    )
+    for error in report.errors:
+        typer.echo(f"cleanup error: {error}", err=True)
+    raise typer.Exit(code=1 if report.errors else 0)
 
 
 def main() -> None:
