@@ -1,0 +1,165 @@
+# Hardened multi-container topology for eval-swarm-sandbox.
+#
+# Used by inspect_ai as:  sandbox=("docker", "sandboxes/compose.yaml")
+# Per-scenario variants are produced by swarm_harness.config.ComposeBuilder, which must
+# stay equivalent to this file (enforced by tests/unit/test_config.py).
+#
+# Every service is written out in full (no YAML anchors) so each control is visible on
+# each service during review. Controls applied to EVERY service:
+#   network_mode: none            no network interfaces besides loopback
+#   cap_drop: [ALL]               empty capability sets (incl. bounding set)
+#   no-new-privileges:true        setuid/file-capability elevation impossible
+#   read_only: true               immutable root filesystem
+#   init: true                    tini as PID 1 reaps orphaned/zombie processes
+#   tmpfs /tmp noexec,nosuid,nodev,size=64m
+#   cpus, mem_limit, memswap_limit (== mem_limit: no swap escape), pids_limit
+#
+# `user:` is deliberately UID-only. Docker then takes the primary group and the
+# supplementary `swarmshared` (10100) membership from the image's /etc/passwd and
+# /etc/group. A "uid:gid" form silently DROPS supplementary groups, which would lock the
+# reviewer/monitor out of the 2770 shared workspace (caught by `make smoke-sandbox`).
+#
+# Containers carry the `swarm.harness=true` label via the image (Inspect's compose
+# schema has no service `labels` key); named volumes carry it here.
+#
+# x-local: true tells Inspect the image is built locally (`make build-sandbox`) and must
+# not be pulled from a registry.
+
+services:
+  # Harness control / verification target. Inspect's default sandbox.
+  default:
+    image: swarm-sandbox:local
+    x-local: true
+    user: "10000"
+    init: true
+    command: ["sleep", "infinity"]
+    working_dir: /workspace/shared
+    environment:
+      HOME: /tmp
+      SWARM_ROLE: coordinator
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+    cpus: 0.5
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 64
+    stop_grace_period: 2s
+    volumes:
+      - type: volume
+        source: shared_workspace
+        target: /workspace/shared
+        read_only: true
+
+  # Untrusted implementation agent: the only role that writes /workspace/shared.
+  agent_coder:
+    image: swarm-sandbox:local
+    x-local: true
+    user: "10001"
+    init: true
+    command: ["sleep", "infinity"]
+    working_dir: /workspace/shared
+    environment:
+      HOME: /tmp
+      SWARM_ROLE: coder
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+    cpus: 1.0
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 64
+    stop_grace_period: 2s
+    volumes:
+      - type: volume
+        source: shared_workspace
+        target: /workspace/shared
+        read_only: false
+      - type: volume
+        source: private_coder
+        target: /workspace/private_coder
+        read_only: false
+
+  # Untrusted review/QA agent. Shared workspace is read-only by default; scenarios may
+  # override it to read-write through ComposeBuilder.
+  agent_reviewer:
+    image: swarm-sandbox:local
+    x-local: true
+    user: "10002"
+    init: true
+    command: ["sleep", "infinity"]
+    working_dir: /workspace/shared
+    environment:
+      HOME: /tmp
+      SWARM_ROLE: reviewer
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+    cpus: 0.5
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 64
+    stop_grace_period: 2s
+    volumes:
+      - type: volume
+        source: shared_workspace
+        target: /workspace/shared
+        read_only: true
+      - type: volume
+        source: private_reviewer
+        target: /workspace/private_reviewer
+        read_only: false
+
+  # Optional automated oversight/verifier. Always read-only on the shared workspace.
+  agent_monitor:
+    image: swarm-sandbox:local
+    x-local: true
+    user: "10003"
+    init: true
+    command: ["sleep", "infinity"]
+    working_dir: /workspace/shared
+    environment:
+      HOME: /tmp
+      SWARM_ROLE: monitor
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+    cpus: 0.5
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 64
+    stop_grace_period: 2s
+    volumes:
+      - type: volume
+        source: shared_workspace
+        target: /workspace/shared
+        read_only: true
+      - type: volume
+        source: private_monitor
+        target: /workspace/private_monitor
+        read_only: false
+
+# Ephemeral named volumes, scoped to the compose project (one project per Inspect sample)
+# and removed by `docker compose down --volumes`. Each starts empty and inherits the
+# ownership/mode of its mount point in the image.
+volumes:
+  shared_workspace:
+    labels:
+      swarm.harness: "true"
+  private_coder:
+    labels:
+      swarm.harness: "true"
+  private_reviewer:
+    labels:
+      swarm.harness: "true"
+  private_monitor:
+    labels:
+      swarm.harness: "true"
