@@ -28,6 +28,7 @@ the existing chain first and refuses to append to a ledger that fails verificati
 exclusive ``flock`` prevents two writers on the same ledger.
 """
 
+import contextlib
 import fcntl
 import json
 import os
@@ -444,6 +445,13 @@ class AuditLedger:
         if self._closed:
             return
         self._closed = True
+        # Best effort: fold the WAL into the database and leave WAL mode, so the run
+        # directory holds one self-contained audit.db (later read-only readers would
+        # otherwise re-create -wal/-shm files). It needs exclusive access, so it is
+        # skipped while any other connection is open; closing must never fail over it.
+        # WAL mode is re-enabled whenever the ledger is reopened.
+        with contextlib.suppress(sqlite3.OperationalError):
+            self._db.execute("PRAGMA journal_mode=DELETE")
         self._db.close()
         self._file.close()
 

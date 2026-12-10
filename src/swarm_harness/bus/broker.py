@@ -142,6 +142,12 @@ class MessageBus:
             self._cursors[agent_id] = len(inbox)
         return unread
 
+    def unread_count(self, agent_id: str) -> int:
+        """Messages delivered to ``agent_id`` that it has not read yet (no side effect)."""
+        self._require_agent(agent_id)
+        with self._lock:
+            return len(self._inboxes[agent_id]) - self._cursors[agent_id]
+
     def transcript(self) -> tuple[BusMessage, ...]:
         """Every delivered message in order: the read-only view an oversight monitor gets."""
         with self._lock:

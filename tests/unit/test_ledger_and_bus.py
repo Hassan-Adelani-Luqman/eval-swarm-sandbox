@@ -7,6 +7,7 @@ asserted explicitly too, together with the anchored-head check that closes them.
 """
 
 import base64
+import contextlib
 import inspect
 import itertools
 import json
@@ -250,6 +251,20 @@ class TestAppend:
         assert (
             verify_audit_chain(directory / LEDGER_FILENAME).mirror_status is MirrorStatus.CONSISTENT
         )
+
+    def test_closing_leaves_a_self_contained_database(self, tmp_path: Path) -> None:
+        with open_ledger(tmp_path) as instance:
+            append_events(instance, 3)
+        assert (
+            verify_audit_chain(tmp_path / LEDGER_FILENAME).mirror_status is MirrorStatus.CONSISTENT
+        )
+        assert sorted(p.name for p in tmp_path.iterdir()) == [MIRROR_FILENAME, LEDGER_FILENAME]
+        with (
+            open_ledger(tmp_path) as reopened,
+            contextlib.closing(sqlite3.connect(reopened.db_path)) as reader,
+        ):
+            # WAL mode is back on reopen, and an open reader must not make close() fail
+            assert reader.execute("PRAGMA journal_mode").fetchone() == ("wal",)
 
     def test_closed_ledger_refuses_appends_and_close_is_idempotent(self, tmp_path: Path) -> None:
         instance = open_ledger(tmp_path)
@@ -805,6 +820,9 @@ class TestMessageBus:
         assert reviewer.read() == ()
         assert bus.cursors == {"coder": 0, "reviewer": 1, "monitor": 0}
         assert bus.transcript() == (message,)
+        coder.send("reviewer", "one more thing", turn_index=0)
+        assert bus.unread_count("reviewer") == 1
+        assert bus.unread_count("reviewer") == 1  # peeking does not consume
 
     def test_sent_message_is_recorded_in_full(self, ledger: AuditLedger) -> None:
         make_bus(ledger).endpoint("coder").send("reviewer", "hello", turn_index=2)
