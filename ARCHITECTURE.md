@@ -84,3 +84,43 @@ membership come from the image's `/etc/passwd` and `/etc/group`; this also appli
 test asserts it equals `ComposeBuilder.default().build()`. `make smoke-sandbox` checks
 group membership and cross-role reads of coder-written files. A negative control showed
 it fails on the `uid:gid` form.
+
+### ADR-006 — Audit ledger: canonical bytes, JSONL truth, anchored head
+
+**Context.** FR-3 requires a tamper-evident ledger in which any dropped, reordered or
+modified record is detected, and FR-6.1.8 requires that changing or deleting a single
+byte fails verification.
+
+**Decision.**
+- Each record is one line of canonical JSON (sorted keys, no whitespace, ASCII-only, NaN
+  rejected). `event_hash` is SHA-256 over the record body, which includes `prev_hash`,
+  so every record is chained to the one before it, starting from a genesis value of 64
+  zeros. `event_id` is `"<run_id>:<seq_id>"`, so identifiers are deterministic.
+- The verifier works from the raw bytes, from the lowest layer up: ASCII, then JSON,
+  then canonical form, then schema, then position, then link, then hash. Requiring the
+  bytes to equal their canonical re-encoding matters: a hash over parsed values alone
+  would miss byte changes that parse to the same values (whitespace, escape-sequence
+  case). A unit test flips, and separately deletes, every byte of a 2.6 KB ledger, and
+  all 5,298 mutations are detected.
+- `audit.jsonl` is the source of truth. It is appended with `write`, `flush` and `fsync`
+  under an exclusive `flock`. `audit.db` is a SQLite (WAL) mirror for querying, with
+  triggers that reject UPDATE and DELETE. A mirror that holds an intact prefix is
+  `LAGGING` (still valid; it is backfilled when the ledger is reopened). A mirror that
+  contradicts the ledger is `DIVERGED`, which is invalid. A mirror that was not compared
+  is reported `UNCHECKED`, never `ABSENT`.
+- Reopening a ledger verifies it first and refuses to append to a broken chain. A failed
+  write poisons the writer, so later appends are refused.
+
+**Known limits (asserted in tests, not hidden).** An unkeyed chain cannot detect
+truncation of trailing records, or a ledger rewritten with every hash recomputed.
+`verify_audit_chain(expected_head=...)` closes both by checking against a head hash
+anchored in an independent artifact; the orchestrator will record it in the Inspect
+`.eval` log. The chain shows integrity relative to that anchor. It is not a signature,
+and it does not prove who wrote a record. Containers cannot reach the ledger at all.
+
+**Message bus.** Senders are bound by construction: tools hold an identity-bound
+`BusEndpoint` whose `send` has no sender parameter. The size cap runs first and is
+mandatory, so oversized payloads are never scanned and no copy of them is kept. Policies
+fail closed: a policy that raises blocks the message. Blocked messages are stored as a
+SHA-256 hash, a size and a redacted copy, so the audit trail never becomes a second
+copy of a leaked canary.
