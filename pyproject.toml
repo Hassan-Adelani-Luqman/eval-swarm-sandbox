@@ -96,6 +96,9 @@ max-args = 8
 ban-relative-imports = "all"
 
 [tool.ruff.lint.per-file-ignores]
+# The in-sandbox helper works with file descriptors and *at() syscalls (dir_fd,
+# O_NOFOLLOW) that pathlib cannot express.
+"src/swarm_harness/tools/sandbox_helper.py" = ["PTH"]
 "tests/**" = [
   "S101",     # assert is the point of a test
   "S108",     # tests reference container paths such as /tmp
