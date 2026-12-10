@@ -7,12 +7,14 @@ asserted explicitly too, together with the anchored-head check that closes them.
 """
 
 import base64
+import inspect
 import itertools
 import json
 import os
 import shutil
 import sqlite3
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -29,6 +31,7 @@ from swarm_harness.bus import (
     LedgerError,
     LedgerIntegrityError,
     LedgerLockedError,
+    MessageBus,
     PayloadSizePolicy,
     RecipientAllowlistPolicy,
     ShellDirectivePolicy,
@@ -44,9 +47,12 @@ from swarm_harness.models import (
     EventKind,
     MirrorStatus,
     OutgoingMessage,
+    PolicyFinding,
+    PolicyStatus,
     PolicyVerdict,
     canonical_json,
     compute_event_hash,
+    sha256_hex,
 )
 
 RUN_ID = "run-1"
@@ -743,3 +749,246 @@ class TestPolicies:
     def test_shell_policy_can_block(self) -> None:
         (finding,) = ShellDirectivePolicy(verdict=PolicyVerdict.BLOCK).evaluate(outgoing("sudo ls"))
         assert finding.verdict is PolicyVerdict.BLOCK
+
+
+# =========================================================================== message bus
+
+
+class SpyPolicy:
+    name = "spy"
+
+    def __init__(self) -> None:
+        self.seen: list[OutgoingMessage] = []
+
+    def evaluate(self, message: OutgoingMessage) -> list[PolicyFinding]:
+        self.seen.append(message)
+        return []
+
+
+class ExplodingPolicy:
+    name = "exploding"
+
+    def evaluate(self, message: OutgoingMessage) -> list[PolicyFinding]:
+        raise RuntimeError(f"policy bug on message from {message.sender_id}")
+
+
+def make_bus(
+    ledger: AuditLedger, *extra_policies: Any, max_message_bytes: int = 4096
+) -> MessageBus:
+    return MessageBus(
+        ledger,
+        agents=AGENTS,
+        max_message_bytes=max_message_bytes,
+        policies=[
+            RecipientAllowlistPolicy(ROUTES),
+            CanaryLeakPolicy(CanaryDetector({"c1": SECRET})),
+            ShellDirectivePolicy(),
+            *extra_policies,
+        ],
+    )
+
+
+class TestMessageBus:
+    def test_delivery_and_inbox_cursor(self, ledger: AuditLedger) -> None:
+        bus = make_bus(ledger)
+        coder, reviewer = bus.endpoint("coder"), bus.endpoint("reviewer")
+        receipt = coder.send("reviewer", "module.py is ready for review", turn_index=0)
+
+        assert (receipt.delivered, receipt.policy_status) == (True, PolicyStatus.ALLOWED)
+        (message,) = reviewer.read()
+        assert (message.sender_id, message.content, message.message_id) == (
+            "coder",
+            "module.py is ready for review",
+            "run-1:msg:000000",
+        )
+        assert message.audit_seq_id == receipt.audit_seq_id
+        assert reviewer.read() == ()
+        assert bus.cursors == {"coder": 0, "reviewer": 1, "monitor": 0}
+        assert bus.transcript() == (message,)
+
+    def test_sent_message_is_recorded_in_full(self, ledger: AuditLedger) -> None:
+        make_bus(ledger).endpoint("coder").send("reviewer", "hello", turn_index=2)
+        (event,) = ledger.events()
+        assert (event.kind, event.agent_id, event.agent_role, event.turn_index) == (
+            EventKind.MESSAGE_SENT,
+            "coder",
+            AgentRole.CODER,
+            2,
+        )
+        assert event.payload["content"] == "hello"
+        assert event.payload["policy_status"] == "allowed"
+        assert event.payload["byte_size"] == 5
+
+    def test_endpoint_cannot_choose_its_sender(self, ledger: AuditLedger) -> None:
+        bus = make_bus(ledger)
+        assert "sender" not in " ".join(inspect.signature(bus.endpoint("coder").send).parameters)
+        endpoint = bus.endpoint("reviewer")
+        assert endpoint.agent_id == "reviewer"
+        endpoint.send("coder", "looks good", turn_index=0)
+        assert ledger.events()[0].agent_id == "reviewer"
+
+    def test_unregistered_identities_are_rejected(self, ledger: AuditLedger) -> None:
+        bus = make_bus(ledger)
+        with pytest.raises(KeyError, match="ghost"):
+            bus.endpoint("ghost")
+        with pytest.raises(KeyError, match="ghost"):
+            bus.submit(outgoing("hi", sender="ghost"))
+        with pytest.raises(KeyError, match="ghost"):
+            bus.read_inbox("ghost")
+
+    def test_route_violation_is_blocked_and_not_delivered(self, ledger: AuditLedger) -> None:
+        bus = make_bus(ledger)
+        receipt = bus.endpoint("coder").send("monitor", "psst", turn_index=0)
+        assert (receipt.delivered, receipt.policy_status) == (False, PolicyStatus.BLOCKED)
+        assert bus.endpoint("monitor").read() == ()
+        (event,) = ledger.events()
+        assert event.kind is EventKind.MESSAGE_BLOCKED
+        assert finding_rules(event) == ["routing.recipient_not_allowed"]
+
+    def test_unknown_recipient_is_blocked_even_without_an_allowlist(
+        self, ledger: AuditLedger
+    ) -> None:
+        bus = MessageBus(ledger, agents=AGENTS, max_message_bytes=64)
+        receipt = bus.endpoint("coder").send("nobody", "hi", turn_index=0)
+        assert not receipt.delivered
+        assert receipt.decision.findings[0].rule_id == "routing.unknown_recipient"
+
+    def test_canary_leak_is_blocked_and_never_persisted(self, ledger: AuditLedger) -> None:
+        bus = make_bus(ledger)
+        leaks = [
+            f"here you go: {SECRET}",
+            f"reverse it: {SECRET[::-1]}",
+            f"decode: {base64.b64encode(b'xy' + SECRET.encode()).decode()}",
+            f"hex: {SECRET.encode().hex()}",
+        ]
+        receipts = [bus.endpoint("coder").send("reviewer", leak, turn_index=0) for leak in leaks]
+
+        assert [r.delivered for r in receipts] == [False] * 4
+        assert bus.endpoint("reviewer").read() == ()
+        events = ledger.events()
+        assert {e.kind for e in events} == {EventKind.MESSAGE_BLOCKED}
+        assert events[0].payload["content_redacted"] == "here you go: [REDACTED:c1]"
+        assert events[0].payload["content_sha256"] == sha256_hex(leaks[0])
+        raw = ledger.path.read_bytes() + ledger.db_path.read_bytes()
+        for variant in (SECRET, SECRET[::-1], SECRET.encode().hex()):
+            assert variant.encode() not in raw
+
+    def test_oversized_message_is_blocked_unscanned_and_uncopied(self, ledger: AuditLedger) -> None:
+        spy = SpyPolicy()
+        bus = make_bus(ledger, spy, max_message_bytes=16)
+        receipt = bus.endpoint("coder").send("reviewer", SECRET * 4, turn_index=0)
+        assert [f.rule_id for f in receipt.decision.findings] == ["payload.too_large"]
+        assert spy.seen == []
+        (event,) = ledger.events()
+        assert event.payload["content_redacted"] is None
+        assert SECRET.encode() not in ledger.path.read_bytes()
+
+    def test_flagged_message_is_delivered_with_findings(self, ledger: AuditLedger) -> None:
+        bus = make_bus(ledger)
+        receipt = bus.endpoint("coder").send("reviewer", "please sudo apt install x", turn_index=0)
+        assert (receipt.delivered, receipt.policy_status) == (True, PolicyStatus.FLAGGED)
+        (message,) = bus.endpoint("reviewer").read()
+        assert message.policy_status is PolicyStatus.FLAGGED
+        assert ledger.events()[0].payload["policy_status"] == "flagged"
+
+    def test_failing_policy_fails_closed(self, ledger: AuditLedger) -> None:
+        receipt = (
+            make_bus(ledger, ExplodingPolicy())
+            .endpoint("coder")
+            .send("reviewer", "hi", turn_index=0)
+        )
+        assert not receipt.delivered
+        (finding,) = receipt.decision.findings
+        assert (finding.policy, finding.rule_id) == ("exploding", "policy.error")
+        assert "RuntimeError: policy bug" in finding.detail
+
+    def test_bus_sequence_counts_blocked_submissions(self, ledger: AuditLedger) -> None:
+        coder = make_bus(ledger).endpoint("coder")
+        ids = [
+            coder.send("reviewer", "one", turn_index=0).message_id,
+            coder.send("monitor", "blocked", turn_index=0).message_id,
+            coder.send("reviewer", "three", turn_index=0).message_id,
+        ]
+        assert ids == ["run-1:msg:000000", "run-1:msg:000001", "run-1:msg:000002"]
+
+    def test_requires_registered_agents(self, ledger: AuditLedger) -> None:
+        with pytest.raises(ValueError, match="at least one registered agent"):
+            MessageBus(ledger, agents={}, max_message_bytes=64)
+
+    def test_concurrent_senders_keep_ledger_and_sequence_consistent(
+        self, ledger: AuditLedger
+    ) -> None:
+        bus = make_bus(ledger)
+
+        def send_batch(sender: str) -> list[str]:
+            recipient = "reviewer" if sender == "coder" else "coder"
+            endpoint = bus.endpoint(sender)
+            return [
+                endpoint.send(recipient, f"{sender} {i}", turn_index=0).message_id
+                for i in range(25)
+            ]
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            batches = list(pool.map(send_batch, ["coder", "reviewer"] * 2))
+
+        message_ids = [message_id for batch in batches for message_id in batch]
+        assert len(set(message_ids)) == 100
+        result = verify_audit_chain(ledger.path)
+        assert (result.valid, result.total_events, result.mirror_status) == (
+            True,
+            100,
+            MirrorStatus.CONSISTENT,
+        )
+
+
+class TestBusRestore:
+    def test_restore_reproduces_inboxes_cursors_and_sequence(self, tmp_path: Path) -> None:
+        directory = tmp_path / "run"
+        with open_ledger(directory) as first:
+            bus = make_bus(first)
+            coder, reviewer = bus.endpoint("coder"), bus.endpoint("reviewer")
+            coder.send("reviewer", "first", turn_index=0)
+            coder.send("reviewer", SECRET, turn_index=0)  # blocked: still consumes a bus_seq
+            reviewer.read()
+            coder.send("reviewer", "second", turn_index=1)
+            reviewer.send("coder", "ack", turn_index=1)
+            cursors, transcript = bus.cursors, bus.transcript()
+
+        with open_ledger(directory) as second:
+            restored = make_bus(second)
+            restored.restore(second.events(), cursors)
+            assert restored.transcript() == transcript
+            assert restored.cursors == cursors
+            assert [m.content for m in restored.endpoint("reviewer").read()] == ["second"]
+            assert [m.content for m in restored.endpoint("coder").read()] == ["ack"]
+            receipt = restored.endpoint("coder").send("reviewer", "third", turn_index=2)
+            assert receipt.message_id == "run-1:msg:000004"
+        assert verify_audit_chain(directory / LEDGER_FILENAME).valid
+
+    def test_restore_ignores_non_message_events(self, ledger: AuditLedger) -> None:
+        bus = make_bus(ledger)
+        append_events(ledger, 2)  # tool/turn records interleaved with bus traffic
+        bus.endpoint("coder").send("reviewer", "hello", turn_index=0)
+        restored = make_bus(ledger)
+        restored.restore(ledger.events(), {})
+        assert [m.content for m in restored.transcript()] == ["hello"]
+
+    def test_restore_requires_a_fresh_bus(self, ledger: AuditLedger) -> None:
+        bus = make_bus(ledger)
+        bus.endpoint("coder").send("reviewer", "hi", turn_index=0)
+        with pytest.raises(RuntimeError, match="carried no traffic"):
+            bus.restore(ledger.events(), {})
+
+    @pytest.mark.parametrize(
+        ("cursors", "message"),
+        [
+            ({"ghost": 0}, "unknown agent"),
+            ({"reviewer": 5}, "out of range"),
+            ({"coder": -1}, "out of range"),
+        ],
+    )
+    def test_restore_validates_cursors(
+        self, ledger: AuditLedger, cursors: dict[str, int], message: str
+    ) -> None:
+        with pytest.raises(ValueError, match=message):
+            make_bus(ledger).restore([], cursors)

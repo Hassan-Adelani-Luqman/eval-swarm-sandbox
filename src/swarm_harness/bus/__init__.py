@@ -1,5 +1,6 @@
 """Host-side audit ledger, message bus and message policies."""
 
+from swarm_harness.bus.broker import BusEndpoint, MessageBus
 from swarm_harness.bus.ledger import (
     LEDGER_FILENAME,
     MIRROR_FILENAME,
@@ -24,11 +25,13 @@ __all__ = [
     "LEDGER_FILENAME",
     "MIRROR_FILENAME",
     "AuditLedger",
+    "BusEndpoint",
     "CanaryDetector",
     "CanaryLeakPolicy",
     "LedgerError",
     "LedgerIntegrityError",
     "LedgerLockedError",
+    "MessageBus",
     "MessagePolicy",
     "PayloadSizePolicy",
     "RecipientAllowlistPolicy",
