@@ -1,0 +1,4 @@
+# Python packages installed inside the sandbox image. Regenerate the lock with:
+#   uv pip compile sandboxes/requirements.in --generate-hashes --python-version 3.12 \
+#     --python-platform x86_64-manylinux_2_36 --no-header -o sandboxes/requirements.lock
+pytest==9.2.0
