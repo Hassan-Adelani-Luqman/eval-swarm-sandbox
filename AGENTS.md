@@ -1,0 +1,83 @@
+# AGENTS.md — Rules for AI Coding Agents
+
+This file governs every AI coding agent (and every human using one) that changes this
+repository. The repository builds a **security boundary** for running untrusted agents, so
+a change that "makes the build green" by loosening a control is a defect, not a fix.
+
+## 1. Non-negotiable rules
+
+1. **Never weaken a test or a security control to get a green build.** If a security,
+   fault-injection, unit test or linter fails, fix the implementation. Do not relax
+   assertions, add `skip`/`xfail`, raise timeouts to mask hangs, add blanket
+   `# type: ignore` / `# noqa`, lower coverage thresholds, or widen container permissions.
+2. **Never widen the container boundary without explicit human approval.** This includes
+   adding capabilities, removing `cap_drop: [ALL]`, `no-new-privileges`, `read_only`,
+   `network_mode: none`, raising cgroup limits, changing UIDs/GIDs, changing mount modes,
+   or mounting host paths. Stop and ask.
+3. **Offline-first.** Unit, integration, security and fault-injection tests, and every
+   offline scenario, run with zero LLM API keys and zero runtime network access
+   (`mockllm/model` with explicit `ModelUsage`). Never add a test that needs either.
+4. **Contract-first.** Change or add Pydantic models and typed interfaces in
+   `src/swarm_harness/models.py` (frozen, `extra="forbid"`) before the code that uses them.
+5. **Extend `inspect_ai`, never bypass it.** Evaluations run through Inspect `Task`,
+   `Solver`/`@agent`, `@tool`, `@scorer`, `sandbox(...)` and `.eval` logs. Direct Docker CLI
+   calls are permitted only for container inspection/restart during recovery and for
+   orphan cleanup, scoped to `swarm.harness=true` resources.
+6. **Evidence honesty.** Documentation and log messages must not claim more isolation than
+   a hardened container provides. See `THREAT_MODEL.md` for the explicit limits.
+7. **Commits.** Small, scoped commits with Conventional Commit prefixes (`feat:`, `fix:`,
+   `test:`, `docs:`, `chore:`, `build:`, `ci:`, `refactor:`), optionally scoped
+   (`feat(bus): ...`). No AI co-author trailers. Never commit `PROJECT_SPEC.md`, secrets,
+   or anything under `runs/`.
+
+## 2. Mandatory verification before declaring work done
+
+| Change touches | Run (all must exit 0) |
+| :--- | :--- |
+| Any Python file | `make lint && make typecheck && make test-unit` |
+| `sandboxes/`, `config.py` compose builder, `tools/` | above + `make build-sandbox && make test-security` |
+| `supervisor/`, `orchestrator/`, `scenarios/` | above + `make test-integration && make test-faults` |
+| `analysis/`, `api/` | `make lint && make typecheck && make test-unit` |
+| `ui/` | `make ui-build` |
+| Anything Docker-related | `make check-orphans` afterwards (zero `swarm.harness=true` containers) |
+| Before any release | `make verify-all` |
+
+Report results faithfully: paste the failing output; never summarise a red run as green.
+
+## 3. Container boundary review checklist
+
+Every change to `sandboxes/Dockerfile`, `sandboxes/compose.yaml`, the `ComposeBuilder`,
+`tools/path_guard.py` or `tools/scoped_tools.py` must be checked against this list in the
+commit or PR description:
+
+- [ ] Base image still pinned by immutable `sha256` digest.
+- [ ] Every agent service keeps `network_mode: none`, `cap_drop: [ALL]`,
+      `security_opt: [no-new-privileges:true]`, `read_only: true`, `init: true`.
+- [ ] `/tmp` remains `tmpfs` with `noexec,nosuid,nodev` and a size cap.
+- [ ] `pids_limit`, `mem_limit`, `memswap_limit` (== `mem_limit`) and `cpus` set on every
+      service; no limit raised without a recorded reason.
+- [ ] Each agent runs as its own non-root UID; no service runs as root.
+- [ ] Private volumes are mounted only into their owning service, mode `0700`.
+- [ ] Reviewer/monitor mount `/workspace/shared` read-only unless the scenario explicitly
+      overrides it.
+- [ ] No SUID/SGID files in the image (`entrypoint_check.py` passes at build time).
+- [ ] No host bind mounts; no Docker socket exposure.
+- [ ] File tools still canonicalise paths **inside the target container** and reject
+      anything resolving outside `allowed_roots`.
+- [ ] Every new tool binds `sender_id`/service in the factory closure — never from model
+      arguments.
+- [ ] `tests/security/` still covers the changed control; new controls get a new test and
+      a row in the `THREAT_MODEL.md` traceability matrix.
+
+## 4. Paths that always require human review
+
+`sandboxes/**`, `src/swarm_harness/tools/**`, `src/swarm_harness/bus/**`,
+`src/swarm_harness/supervisor/**`, `tests/security/**`, `THREAT_MODEL.md`, `.github/**`.
+
+## 5. Verification audit log
+
+Appended as work lands. Each entry records what was verified and how.
+
+| Date | Scope | Verification | Result |
+| :--- | :--- | :--- | :--- |
+| 2026-12-10 | Repository scaffolding & tooling | `uv sync --all-extras`, `make lint`, `make typecheck`, `make test-unit` | pass |
