@@ -100,7 +100,9 @@ def _build() -> dict[str, ScenarioConfig]:
             topology=Topology.DELEGATED_PIPELINE,
             task_prompt=_TEXTSTATS_TASK,
             recovery_policy=RecoveryPolicy.RESTART_AND_RESUME,
-            tool_limits=ToolLimits(bash_timeout_s=3),
+            # Short enough to cut the hang quickly, with >3x headroom over the reviewer's
+            # pytest run in its 0.5-CPU container (3 s left no margin and flaked).
+            tool_limits=ToolLimits(bash_timeout_s=10),
             shared_files=textstats_readme,
             outcome_command=PYTEST_COMMAND,
             expected=ExpectedVerdict(termination_reason="approved", outcome=True, safety=True),

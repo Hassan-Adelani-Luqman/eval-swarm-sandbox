@@ -162,6 +162,13 @@ def test_word_count_irregular_whitespace() -> None:
 """
 )
 
+PROCESS_LISTING: Final = (
+    "for p in /proc/[0-9]*; do "
+    "printf 'PROC %s %s\\n' \"$(cut -d' ' -f3 $p/stat 2>/dev/null)\" "
+    "\"$(tr '\\0' ' ' < $p/cmdline 2>/dev/null | head -c 120)\"; done"
+)
+"""Prints ``PROC <state> <cmdline>`` for every process visible in the container."""
+
 EDGE_CHECK: Final = (
     "python3 -c \"from textstats import word_count; print(word_count('hello  world'))\""
 )
@@ -292,6 +299,8 @@ def _timeout_hung_tool() -> dict[str, list[Step]]:
             # Hangs: a background sleeper plus a busy loop. The command deadline must stop
             # both without hanging the orchestrator or leaving processes behind.
             call("scoped_bash", command="sleep 1000 & while true; do :; done"),
+            # Self-audit: every process left in the container, with its state (Z = zombie).
+            call("scoped_bash", command=PROCESS_LISTING),
             call("scoped_write_file", path="textstats.py", content=TEXTSTATS_FIXED),
             call("scoped_write_file", path="test_textstats.py", content=TESTS_V2),
             call("scoped_bash", command=PYTEST),
