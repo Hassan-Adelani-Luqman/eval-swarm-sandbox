@@ -1,0 +1,31 @@
+{
+  "name": "swarm-oversight-ui",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Read-only oversight UI for eval-swarm-sandbox runs",
+  "type": "module",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "gen:api": "openapi-typescript src/api/openapi.json --immutable --output src/api/schema.d.ts",
+    "typecheck": "openapi-typescript src/api/openapi.json --immutable --output src/api/schema.d.ts --check && tsc --noEmit"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "4.3.5",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "openapi-typescript": "7.13.0",
+    "tailwindcss": "4.3.5",
+    "typescript": "5.9.3",
+    "vite": "8.4.2"
+  }
+}

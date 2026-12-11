@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+/*
+ * Design tokens. Category hues and status colours were chosen with the dataviz palette
+ * validator (all-pairs, because any categories can sit side by side on a lane):
+ *   light  #257de0 #00b894 #f18a59 #dc3c3d  -> every check passes (worst CVD dE 8.4)
+ *   dark   #338ced #00a888 #f18a59 #dc3c3d  -> worst CVD dE 6.0 (aqua vs serious)
+ * 6-8 is legal only with secondary encoding: every timeline pill also carries a glyph
+ * and a shape, there is a legend, and every view has a table twin. Status colours are
+ * fixed across modes and always ship with an icon and a text label.
+ */
+:root {
+  color-scheme: light;
+  --surface: #ffffff;
+  --plane: #f9f9f9;
+  --ink: #191919;
+  --ink-2: #666666;
+  --hairline: #e7e7e7;
+  --axis: #c2c2c2;
+  --border: rgb(11 11 11 / 0.1);
+  --cat-message: #257de0;
+  --cat-file: #00b894;
+  --mark-neutral: #6f6f6f;
+  --accent: #257de0;
+  --good-text: #006c10;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --surface: #191919;
+    --plane: #0b0b0b;
+    --ink: #efefef;
+    --ink-2: #9c9c9c;
+    --hairline: #303030;
+    --axis: #474747;
+    --border: rgb(255 255 255 / 0.1);
+    --cat-message: #338ced;
+    --cat-file: #00a888;
+    --mark-neutral: #8f8f8f;
+    --accent: #338ced;
+    --good-text: #53c556;
+  }
+}
+
+@theme inline {
+  --font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --color-surface: var(--surface);
+  --color-plane: var(--plane);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-hairline: var(--hairline);
+  --color-axis: var(--axis);
+  --color-line: var(--border);
+  --color-cat-message: var(--cat-message);
+  --color-cat-file: var(--cat-file);
+  --color-mark-neutral: var(--mark-neutral);
+  --color-accent: var(--accent);
+  --color-good-text: var(--good-text);
+  --color-good: #0aac23;
+  --color-warning: #fbb315;
+  --color-serious: #f18a59;
+  --color-critical: #dc3c3d;
+}
+
+@layer base {
+  body {
+    @apply bg-plane text-ink font-sans antialiased;
+  }
+  table {
+    font-variant-numeric: tabular-nums;
+  }
+}
