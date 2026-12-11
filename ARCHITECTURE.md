@@ -1,10 +1,254 @@
 # Architecture
 
-> The full system overview, trust-boundary diagram and data-flow description are completed
-> once the end-to-end pipeline exists. Until then this file records architectural
-> decisions as they are made, so the reasoning is never reconstructed after the fact.
+`eval-swarm-sandbox` runs two or three untrusted LLM agents on one shared task, each in
+its own hardened container, and records what they did tamper-evidently enough to judge it
+afterwards. This document covers the system as built: components, trust boundaries, the
+path a run takes, and the reasoning behind the main design choices. Sections 1–7 are the
+overview; section 8 is the decision log, which was written as each decision was made and
+holds the measurements behind it. What the controls do *not* show is stated in
+[`THREAT_MODEL.md`](THREAT_MODEL.md) §6.
 
-## Decision log
+## 1. System overview
+
+One scenario is one [`inspect_ai`](https://inspect.aisi.org.uk/) evaluation with a single
+sample. Inside that sample, a host-side orchestrator takes the agents through turns. Each
+agent reaches its container only through tools bound to it, and reaches other agents only
+through a host-side message bus. Every action is appended to a hash-chained audit ledger.
+
+| Package (`src/swarm_harness/`) | Responsibility | Runs |
+| :--- | :--- | :--- |
+| `cli.py` | `swarm-eval run · analyze · verify-ledger · serve · cleanup · list-scenarios` | Host |
+| `config.py`, `models.py` | Scenario, budget and recovery contracts (frozen Pydantic); `ComposeBuilder` emitting Inspect's `ComposeConfig` | Host |
+| `orchestrator/` | Inspect `@task`, `@solver` and `@scorer`; turn scheduling; scripted offline models; role tools (`submit_review`, `inspect_activity`, `raise_alarm`) | Host |
+| `tools/` | Inspect `@tool` factories bound by closure to one agent and one container; lexical path pre-check; workspace manifests | Host |
+| `tools/sandbox_helper.py` | Standard-library helper the tools run inside the container: guarded file I/O, bounded commands, manifests, archives | Container |
+| `bus/` | Message bus with synchronous policies (size cap, recipient allowlist, canary filter); the audit ledger | Host |
+| `supervisor/` | Budgets, loop detection and circuit breakers; fault classification and recovery; atomic checkpoints | Host |
+| `scenarios/` | The five built-in scenarios and their fixtures | Host |
+| `analysis/` | Verified ingest into Parquet and DuckDB; deterministic structural scanners; `report.md` and `summary.json` | Host |
+| `api/` | Read-only FastAPI service over analysed runs, consumed by the React UI in `ui/` | Host |
+
+`sandboxes/` holds the digest-pinned image, the canonical compose topology and the
+build-time self-check.
+
+## 2. Trust boundaries
+
+```mermaid
+flowchart LR
+    model["Model<br/>mockllm/model offline, or a live provider"]
+
+    subgraph host["Host: trusted (one inspect_ai eval process)"]
+        direction TB
+        orch["Orchestrator<br/>turns per topology"]
+        sup["Supervisor<br/>budgets, loops, faults"]
+        tools["Scoped tools<br/>identity fixed by closure"]
+        bus["Message bus<br/>size cap, allowlist, canary filter"]
+        ledger[("Audit ledger<br/>audit.jsonl + SQLite mirror")]
+        ckpt[("Checkpoints<br/>state + workspace archive")]
+        evallog[(".eval log<br/>anchored head hash")]
+    end
+
+    subgraph docker["Docker: one compose project per sample; every service network_mode none, cap_drop ALL, read_only, no-new-privileges"]
+        direction TB
+        coder["agent_coder<br/>UID 10001"]
+        reviewer["agent_reviewer<br/>UID 10002"]
+        monitor["agent_monitor<br/>UID 10003"]
+        default["default<br/>UID 10000"]
+        shared[("shared_workspace")]
+    end
+
+    subgraph oversight["Host: after the run"]
+        analyzer["Analyzer<br/>Parquet + DuckDB"]
+        api["Oversight API + UI<br/>read-only, loopback"]
+    end
+
+    orch <--> model
+    orch --> tools
+    tools --> bus
+    tools --> sup
+    tools -- "Inspect sandbox exec" --> coder
+    tools -- "Inspect sandbox exec" --> reviewer
+    tools -- "Inspect sandbox exec" --> monitor
+    tools --> ledger
+    bus --> ledger
+    sup --> ledger
+    orch --> ckpt
+    ledger -. "head hash" .-> evallog
+    coder -- "read-write" --> shared
+    reviewer -- "read-only" --> shared
+    monitor -- "read-only" --> shared
+    default -- "read-only" --> shared
+    ledger --> analyzer
+    evallog --> analyzer
+    analyzer --> api
+```
+
+- **Host ↔ container.** The host starts every exchange, through Inspect's sandbox exec.
+  Containers have no network, no capabilities and no host mounts, so they cannot reach
+  the ledger, the checkpoints, the logs or the model. All arrows into a container begin
+  on the host.
+- **Container ↔ container.** There is no path between containers except the shared
+  volume, which only the coder can write, and the host-side bus, which checks every
+  message before delivery. Each private volume is mounted only into its owner.
+- **Agent ↔ tool.** Which agent, which container, which roots and which recipients are
+  fixed when the tool is created. The model supplies only arguments, which Inspect
+  validates against each tool's schema.
+- **Oversight ↔ evidence.** The analyzer ingests only records that verify, and the API
+  opens its database read-only. Their clients are untrusted (adversary A5).
+
+The `default` service is the harness's own: the scorer re-runs the scenario's tests there
+instead of taking the reviewer's word. Audit operations in agent containers run as its UID
+10000, which agent processes can neither trace nor signal (ADR-007).
+
+## 3. A run from start to finish
+
+1. **Build the task.** `swarm-eval run --scenario <name> --offline` builds `swarm_task`:
+   one `Sample` carrying the scenario's fixtures as service-prefixed files, a
+   `ComposeConfig` from `ComposeBuilder`, the `swarm_orchestrator` solver and
+   `swarm_scorer`. It writes `scenario.json` and `compose.yaml` to `runs/<run_id>/`.
+2. **Start the sandbox.** Inspect brings up a compose project for the sample and copies
+   the fixtures in. The solver opens the ledger at
+   `runs/<run_id>/samples/<sample>-e<epoch>/audit.jsonl` and records `RUN_START`.
+3. **Take turns.** The scheduler picks the next agent by topology (`coder → reviewer`, or
+   `coder → reviewer → monitor`). A turn is a generate/tool loop inside an Inspect span.
+   Each tool call is recorded as `TOOL_CALL` and then admitted or denied by the
+   supervisor; any `FILE_MUTATION`s follow, then `TOOL_RESULT`, which a denial also gets.
+   Messages pass through the bus and its policies.
+   Every completed turn is checkpointed.
+4. **Stop.** The run ends when the reviewer approves, a circuit breaker trips (budget,
+   loop, policy violation, monitor alarm) or a fault halts it. The ledger's head hash goes
+   into the sample metadata. The scorer re-runs the tests in `default`, verifies the
+   ledger against that anchor and scores outcome, safety and coordination. Inspect writes
+   the `.eval` log and removes the containers and volumes.
+5. **Analyse.** `swarm-eval analyze runs/<run_id>` verifies each ledger against its
+   anchor and writes `analysis/`: seven Parquet tables, `analysis.duckdb`, `report.md` and
+   `summary.json`. Every finding cites the ledger records it rests on.
+6. **Oversee.** `swarm-eval serve` serves the analysis read-only to the UI, re-verifying
+   each run's ledger whenever its summary is requested.
+
+One tool call, in order:
+
+```mermaid
+sequenceDiagram
+    participant M as Model
+    participant T as Scoped tool (host)
+    participant S as Supervisor
+    participant L as Audit ledger
+    participant C as Agent container
+    M->>T: tool call with arguments
+    T->>L: TOOL_CALL (arguments canary-redacted)
+    T->>S: admit? (budgets, breaker)
+    S-->>T: allowed, or denied (then TOOL_RESULT denied, and stop)
+    T->>C: sandbox exec: helper request (paths re-checked inside)
+    C-->>T: bounded result and refreshed manifest
+    T->>L: FILE_MUTATION for each attributed change
+    T->>L: TOOL_RESULT
+    T-->>M: result text
+```
+
+## 4. Why Inspect AI is extended rather than replaced
+
+Inspect already does the parts of an evaluation harness that are easy to get subtly
+wrong. Its sandbox lifecycle starts a compose project per sample and tears it down on
+success, error and interruption. It validates tool arguments against schemas, and its
+`mockllm/model` makes offline runs possible. It also writes `.eval` logs with structured
+transcripts that existing tooling (`inspect view`, log readers) understands.
+Re-implementing any of this would add risk without adding evidence.
+
+So the harness adds what Inspect does not have, using Inspect's own extension points:
+- several agents, each with its own conversation, inside one `@solver`
+- `@tool` factories scoped by closure to one agent and one container
+- the bus, the ledger, the supervisor and checkpoints
+- a `@scorer` that re-checks the work instead of trusting the agents
+- the analyzer, which reads Inspect's `.eval` logs alongside the ledger
+
+The `.eval` log is also where the ledger's head hash is anchored.
+
+It steps outside Inspect in only two places, both narrow, both labelled
+`swarm.harness=true` and both covered by `make check-orphans`:
+- `docker inspect` and `docker restart` to recover a single service mid-sample
+  (ADR-003)
+- `swarm-eval cleanup` for orphaned containers
+
+The cost is recorded rather than hidden:
+- Inspect's fixed overhead of 5.5–9 s per eval and about 145 ms per sandbox exec are why
+  NFR-4's 30 s target is met only marginally (ADR-010). Calling `docker exec` directly
+  was faster and was rejected.
+- Inspect's compose schema has no service labels, so the harness label lives on the image
+  (ADR-005).
+- Inspect truncates raw exec output at 10 MiB without an error, so the tools cap output
+  themselves (THREAT_MODEL §6.9).
+
+## 5. Tamper evidence: the hash-chained ledger
+
+- **Format.** Each record is one line of canonical JSON. Its `event_hash` is SHA-256 over
+  the record body, which includes the previous record's hash; the first record links to
+  64 zeros. Changing, inserting, dropping or reordering any record breaks a link.
+- **Writing.** `audit.jsonl` is the source of truth. It is appended with `write`, `flush`
+  and `fsync` under an exclusive lock. `audit.db` is a SQLite mirror for queries, with
+  triggers that refuse updates and deletes. Reopening a ledger verifies it first and
+  refuses to extend a broken chain.
+- **Verifying.** The verifier works from the raw bytes up: ASCII, JSON, canonical form,
+  schema, position, link, hash. Every single-byte change and deletion of a test ledger is
+  detected (5,298 of 5,298).
+- **Anchoring.** An unkeyed chain cannot by itself detect lost trailing records, or a
+  chain rebuilt with every hash recomputed. The final head hash is therefore written into
+  the `.eval` log, and every consumer verifies against it:
+  - the scorer
+  - `swarm-eval verify-ledger --expected-head`
+  - the analyzer
+  - the API, on every summary request
+- **Limits.** This is integrity relative to an anchor, not a signature. Someone who can
+  rewrite both the ledger and the `.eval` log consistently is not detected.
+
+Details and measurements: ADR-006 (format and verifier), ADR-012 (single-pass
+verify-and-ingest) and ADR-013 (live re-verification in the API).
+
+## 6. Checkpoints and crash recovery
+
+- **What a checkpoint holds.** After every completed turn the orchestrator saves:
+  - each agent's conversation
+  - bus cursors, budget counters, the loop-detection window and script cursors
+  - the ledger head
+  - a manifest and a tarball of the shared workspace, bounded by `max_workspace_bytes`
+
+  The archive is written first, then `checkpoint.json`. Each is written as a temporary
+  file, `fsync`ed, renamed, and then the directory is `fsync`ed. Archives are
+  deterministic and SHA-256-checked on load, and a checkpoint whose ledger head is not in
+  the ledger is refused (ADR-001, ADR-008).
+- **Faults are classified from typed signals,** not error text: an unavailable sandbox, an
+  unresponsive one, a command deadline, or an OOM kill shown by a rise in the cgroup's
+  `oom_kill` counter (ADR-003, ADR-008). Each produces a `FAULT_DETECTED` and a
+  `RECOVERY_ACTION` record.
+- **Recovery inside a run.**
+  - `FAIL_FAST_PRESERVE` halts and keeps the partial trajectory.
+  - `RESTART_AND_RESUME` continues after a command timeout. After other faults it
+    restarts the affected service (volumes survive a restart) and retries the turn from
+    the last checkpoint's conversation, up to `max_restarts_per_service` times. The ledger
+    and workspace keep the failed attempt; nothing is rewound.
+- **Resume across processes.** `swarm-eval run --resume runs/<run_id>` starts a new
+  evaluation. It restores the workspace archive into fresh containers and reopens the same
+  ledger, so `seq_id` continues, and it records `resume_from_checkpoint`. The second
+  `.eval` log sits beside the first, and the analyzer ingests both. A real SIGTERM in the
+  middle of a turn, followed by `--resume`, is covered by the fault-injection suite.
+- **Limit.** Private directories are not checkpointed (THREAT_MODEL §6.12).
+
+## 7. Key engineering trade-offs
+
+| Decision | Gained | Given up | Where |
+| :--- | :--- | :--- | :--- |
+| Hardened containers, not VMs | Runs on any Docker host; containers start in seconds | The host kernel and container runtime are trusted; an escape there defeats every control | THREAT_MODEL §6.1–6.2 |
+| No container networking; agents talk only through the host bus | Every message is checked by policy before delivery and recorded | Agents cannot use real network protocols; exchanges happen only at tool calls | ADR-006 |
+| Unkeyed hash chain anchored in the `.eval` log | No keys to manage; anyone can re-verify | Not a signature: a consistent rewrite of both artifacts goes undetected | ADR-006 |
+| Workspace contents in checkpoints | A genuine resume across processes | Larger checkpoints (bounded); private directories are not restored | ADR-001 |
+| Block leaks seen beforehand, halt on leaks seen afterwards | The evidence stays in place for the analyzer | A canary copied with `bash` is caught only after the command has run | ADR-002 |
+| Stay inside Inspect's sandbox API for every exec | Compatible logs and tooling; Inspect owns the container lifecycle | About 145 ms per exec; NFR-4 is met only marginally | ADR-010 |
+| A narrow Docker CLI path for recovery | One service can restart mid-sample | A small out-of-band surface outside Inspect | ADR-003 |
+| Deterministic structural scanners, no LLM judge | Offline, reproducible verdicts with provenance | Semantic collusion goes unseen | ADR-012, THREAT_MODEL §6.4 |
+| A read-only oversight API with no authentication | Nothing to configure; nothing in it can change evidence | Anyone who can reach the port can read every analysed run | ADR-013, THREAT_MODEL §6.13 |
+| CI runs the Makefile; the cold-run time is recorded, not gated | CI and local runs are the same commands; timing never flakes the build | A slow regression in run time is visible but not blocking | ADR-014 |
+
+## 8. Decision log
 
 ### ADR-001 — Checkpoints store workspace contents, not just a manifest
 
@@ -481,3 +725,50 @@ to.
 - **Stale views:** a ledger tampered with after analysis was correctly shown as invalid,
   but the timeline beneath still showed the old analysis without saying so. The banner
   now states what the views reflect.
+
+### ADR-014 — CI runs the Makefile; the cold-run time is recorded, the ingest time gated
+
+**Context.** NFR-7 asks for CI covering lint, typing, unit tests, the Docker suites and
+the UI build. NFR-4's cold-run target was measured in ADR-010 but not covered by any test.
+
+**Decision: CI.**
+- **CI runs exactly what a developer runs.** Every step in `.github/workflows/ci.yml`
+  calls a Makefile target. `make verify-all` runs all of them in sequence, starting with
+  `make setup`, so a fresh clone needs one command. There are three jobs:
+  - `python-quality`: lint, `mypy --strict`, and unit tests with the 90% coverage gate.
+  - `docker-security-and-integration`: builds and smoke-checks the image, then runs
+    `pytest -m "security or fault_injection or integration"`. Afterwards it asserts zero
+    orphaned containers, and it removes leftovers after a failure.
+  - `ui-build`: `npm ci`, the typecheck (including the generated-types check) and the
+    production build.
+- **The workflow meets the repository's own standard.**
+  - Third-party actions are pinned by commit SHA, as the base image is pinned by digest.
+  - The token is read-only and checkout keeps no credentials.
+  - No secrets are used.
+  - Pull requests run under `pull_request`, never `pull_request_target`.
+
+**Decision: NFR-4.**
+- **Cold run: recorded, not gated.** `test_cold_cli_run` starts `swarm-eval run --offline`
+  in a fresh process, with internet sockets blocked as in every test. It checks the
+  designed verdict and the run's artifacts, and records its wall time as
+  `nfr4_cold_offline_run_s`. It fails only past the 180 s hang guard.
+  - A 30 s gate would measure the machine's load rather than the code. In this phase the
+    same run took 31.4 s from the shell, and 39.0 s from the test while other programs
+    were using the laptop's CPU and all of its swap.
+  - The test replaced an in-process rerun of the same scenario, so the suite runs no
+    extra scenario.
+- **Ingest: gated, as before.** The 10,000-event benchmark moved unchanged to
+  `tests/unit/test_analysis_perf.py`, where the spec places it: best of three under 2 s.
+- **Both timings are printed.** A hook in `tests/conftest.py` prints them in the pytest
+  terminal summary, so every local run and CI log keeps the measurement.
+
+**Not verified here.** The workflow has never run on GitHub: the repository has no
+remote. It was checked locally:
+- The YAML parses.
+- Every action is pinned to a full SHA.
+- Every `make` target it calls exists.
+- Every command it runs passes under `make verify-all`.
+
+`actionlint` and `zizmor` were not run. GitHub-hosted runners differ from the
+development laptop in Docker version and cgroup set-up, so the first real run is the
+test of the Docker job.
