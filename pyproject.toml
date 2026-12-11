@@ -41,6 +41,7 @@ dev = [
   "ruff>=0.17.6,<0.18",
   "mypy>=2.4,<3",
   "types-pyyaml>=6.0.12,<7",
+  "pyarrow-stubs>=20.0.0.20260819",
 ]
 
 [build-system]
