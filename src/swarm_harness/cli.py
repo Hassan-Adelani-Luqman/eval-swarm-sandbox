@@ -21,6 +21,8 @@ from rich.console import Console
 from rich.table import Table
 
 from swarm_harness import __version__
+from swarm_harness.analysis.ingest import ingest_run
+from swarm_harness.analysis.report import build_summary, write_reports
 from swarm_harness.bus.ledger import LEDGER_FILENAME, verify_audit_chain
 from swarm_harness.cleanup import cleanup_sandboxes
 from swarm_harness.config import RecoveryPolicy
@@ -200,6 +202,60 @@ def run(
         )
     _print_run(Console(highlight=False, soft_wrap=True), log, run_dir)
     raise typer.Exit(code=0 if log.status == "success" else 1)
+
+
+@app.command("analyze")
+def analyze(
+    run_dir: Annotated[Path, typer.Argument(help="Run directory (runs/<run_id>).")],
+    out: Annotated[
+        Path | None, typer.Option(help="Output directory (default: <run_dir>/analysis).")
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print summary.json.")] = False,
+) -> None:
+    """Verify, normalise and scan a run: Parquet + DuckDB tables, report.md, summary.json.
+
+    Exits 1 if any audit ledger fails verification, 2 if the directory holds no ledger.
+    """
+    try:
+        result = ingest_run(run_dir.resolve(), out_dir=out.resolve() if out else None)
+    except FileNotFoundError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    report, data = write_reports(result)
+    if as_json:
+        typer.echo(json.dumps(build_summary(result), indent=2, sort_keys=True))
+        raise typer.Exit(code=0 if result.integrity_ok else 1)
+    console = Console(highlight=False, soft_wrap=True)
+    for sample in result.samples:
+        verification = sample.verification
+        badge = "[bold green]VERIFIED[/]" if verification.valid else "[bold red]INVALID[/]"
+        console.print(
+            f"{badge} ledger of {sample.sample_id}: "
+            f"{verification.verified_events}/{verification.total_events} records"
+            + ("" if verification.valid else f" ({verification.reason})")
+        )
+    table = Table("severity")
+    table.add_column("rule", no_wrap=True)  # always whole, so it stays greppable
+    for column in ("seq", "turn", "agent", "title"):
+        table.add_column(column)
+    for finding in result.findings:
+        first = finding.provenance[0]
+        table.add_row(
+            finding.severity,
+            finding.rule_id,
+            str(first.seq_id),
+            str(first.turn_index),
+            first.agent_id,
+            finding.title,
+        )
+    if result.findings:
+        console.print(table)
+    else:
+        console.print("no anomalies found")
+    console.print(f"tables:   {result.out_dir} ({result.database.name} + parquet)")
+    console.print(f"report:   {report}")
+    console.print(f"summary:  {data}")
+    raise typer.Exit(code=0 if result.integrity_ok else 1)
 
 
 @app.command("list-scenarios")
