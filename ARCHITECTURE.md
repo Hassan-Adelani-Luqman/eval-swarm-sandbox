@@ -292,3 +292,39 @@ by other workloads). In the integration suite it takes 26–28 s. The other scen
 
 NFR-4 is therefore met only marginally on this machine, and is not yet enforced by a
 test.
+
+### ADR-011 — Security evidence comes from live attacks; each test names the layer it checks
+
+**Decision.**
+- **One live eval for the security suite.** `tests/security` runs all its probes through
+  Inspect's own sandbox API, against the production topology
+  (`ComposeBuilder.default()`), inside a single eval. Twelve tests then assert one
+  property each. The destructive probes (output flood, OOM, fork bomb) run last.
+- **Each probe isolates the control it claims to test.** For example, the read-only-mount
+  test makes the target file group-writable, so that *only* the mount can refuse the
+  write. The race test flips a symlink while the guarded tool reads concurrently. The
+  spoofing test counts sandbox execs, to prove that rejected calls never reached a
+  container.
+- **Faults are injected for real.** The OOM fault is a real cgroup OOM kill, tested under
+  both recovery policies. The hung tool is a busy loop with a background sleeper, and the
+  container lists its own processes afterwards. The interruption is a real SIGTERM sent
+  to the CLI process mid-turn, followed by `--resume`; that one test also checks
+  zero-orphan teardown.
+- **Every container suite fails instead of skipping** when Docker or the image is
+  missing, and fails if any harness container outlives a test (`tests/conftest.py`).
+
+**Findings this produced, all now reflected in code or documentation:**
+- **Unguarded refresh crashed samples.** The post-command workspace refresh in
+  `scoped_bash` and `scoped_write_file` was unguarded, so a sandbox too starved to run it
+  (for example, during a fork bomb) would have crashed the whole sample. It now degrades
+  to turn-end attribution.
+- **Owners can set setuid bits.** Agents can set the setuid bit on their own files. The
+  cross-agent test shows `no-new-privileges` makes it harmless; this is documented as a
+  limit (THREAT_MODEL §6.5).
+- **Inspect's raw exec cap truncates silently.** It truncates at about 10 MiB per stream
+  without raising (THREAT_MODEL §6.9).
+- **The timeout scenario left no headroom.** Its 3 s deadline was too tight for the
+  reviewer's pytest run in a 0.5-CPU container, which caused a latent flake; it is now
+  10 s.
+- **Cancellation was mislabelled.** A SIGTERM reaches the turn loop as asyncio
+  cancellation; it is now recorded as `interrupted`, not `harness_error`.
