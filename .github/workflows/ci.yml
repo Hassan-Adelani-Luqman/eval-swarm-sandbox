@@ -1,0 +1,103 @@
+# Continuous integration: the same gates as `make verify-all`, split into three jobs.
+#
+# Every step calls a Makefile target, so CI and a developer's machine run identical
+# commands. Third-party actions are pinned by full commit SHA (the tag is in the comment),
+# and the workflow holds a read-only token: it needs no secrets and pushes nothing.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_COLOR: "1"
+
+jobs:
+  python-quality:
+    name: python-quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install locked dependencies (uv sync --frozen --all-extras)
+        run: make setup
+
+      - name: Lint (ruff check, ruff format --check)
+        run: make lint
+
+      - name: Typecheck (mypy --strict)
+        run: make typecheck
+
+      - name: Unit tests (zero Docker, zero network, coverage >= 90%)
+        run: make test-unit
+
+  docker-security-and-integration:
+    name: docker-security-and-integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install locked dependencies (uv sync --frozen --all-extras)
+        run: make setup
+
+      - name: Build the digest-pinned hardened sandbox image
+        run: make build-sandbox
+
+      - name: Smoke-check the hardened compose topology
+        run: make smoke-sandbox
+
+      - name: Security, fault-injection and integration suites (live containers, offline)
+        run: uv run --frozen pytest -m "security or fault_injection or integration"
+
+      - name: Assert zero orphaned harness containers
+        if: ${{ !cancelled() }}
+        run: make check-orphans
+
+      - name: Remove harness containers left by a failed run
+        if: ${{ failure() }}
+        run: make cleanup-sandboxes
+
+  ui-build:
+    name: ui-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install locked UI deps, typecheck and build (npm ci, npm run typecheck, npm run build)
+        run: make ui-build

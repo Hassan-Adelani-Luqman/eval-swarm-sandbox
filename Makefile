@@ -64,7 +64,7 @@ serve: ## Serve the oversight API and built UI on http://127.0.0.1:8000
 ui-build: ## Install locked UI deps, typecheck and build the production bundle
 	cd ui && npm ci && npm run typecheck && npm run build
 
-verify-all: lint typecheck test-unit build-sandbox smoke-sandbox test-integration test-security test-faults ui-build check-orphans ## Full acceptance run
+verify-all: setup lint typecheck test-unit build-sandbox smoke-sandbox test-integration test-security test-faults ui-build check-orphans ## Full acceptance run (works from a fresh clone)
 	@echo "verify-all: every gate passed"
 
 cleanup-sandboxes: ## Remove containers and volumes labelled $(HARNESS_LABEL) (never touches other projects)
