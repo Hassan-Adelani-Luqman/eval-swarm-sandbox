@@ -1,16 +1,14 @@
 """Structural analyzer: ingestion, scanners, reports and ``swarm-eval analyze``.
 
 Covers the Phase 6 gate: Parquet + DuckDB output, canary exfiltration flagged with exact
-provenance, deterministic verdicts across runs (NFR-2) and the 10 000-event ingestion
-benchmark (NFR-4). Everything runs offline: synthetic ledgers, the real orchestrator
-over ``LocalSandbox``, and a tiny Inspect eval on ``mockllm`` for the ``.eval`` anchor.
+provenance, and deterministic verdicts across runs (NFR-2). The 10 000-event ingestion
+benchmark (NFR-4) is in ``test_analysis_perf.py``. Everything runs offline: synthetic
+ledgers, the real orchestrator over ``LocalSandbox``, and a tiny Inspect eval on
+``mockllm`` for the ``.eval`` anchor.
 """
 
 import gc
 import json
-import os
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -67,26 +65,6 @@ from swarm_harness.models import (
 from swarm_harness.scenarios.registry import get_scenario
 
 cli = CliRunner()
-
-BENCHMARK = """
-import json, sys, time
-from pathlib import Path
-from swarm_harness.analysis.ingest import ingest_run
-
-run_dir, out = Path(sys.argv[1]), Path(sys.argv[2])
-timings = []
-for attempt in range(3):
-    wall, cpu = time.perf_counter(), time.process_time()
-    result = ingest_run(run_dir, out_dir=out / str(attempt))
-    timings.append([time.perf_counter() - wall, time.process_time() - cpu])
-    assert result.integrity_ok
-tracer = sys.gettrace() or sys.monitoring.get_tool(sys.monitoring.COVERAGE_ID)
-print(json.dumps({
-    "timings": timings,
-    "events": result.tables["events"].num_rows,
-    "tracer": None if tracer is None else repr(tracer),
-}))
-"""
 
 
 @pytest.fixture(autouse=True)
@@ -735,42 +713,6 @@ class TestIngest:
     )
     def test_turn_span_names(self, name: str, parsed: tuple[int, str] | None) -> None:
         assert _parse_turn_span(name) == parsed
-
-    def test_ingests_10k_events_in_under_two_seconds(
-        self, tmp_path: Path, record_property: Any
-    ) -> None:
-        """NFR-4: verify, scan and normalise 10 000 events into Parquet + DuckDB.
-
-        The timed call is the whole ``ingest_run``: chain verification, every scanner,
-        row derivation and both writers. It runs in a fresh interpreter, as
-        ``swarm-eval analyze`` does, so the measurement excludes the coverage tracer
-        (``make test-unit``) and this process's heap. Best of three runs (scheduler
-        noise only ever adds time); CPU time is recorded alongside for diagnosis.
-        """
-        builder = synthetic_run(tmp_path / "run", events=10_000)
-        clean = {
-            key: value
-            for key, value in os.environ.items()
-            if not key.startswith(("COV_CORE_", "COVERAGE_"))
-        }
-        completed = subprocess.run(  # noqa: S603 - this interpreter, fixed script
-            [sys.executable, "-c", BENCHMARK, str(tmp_path / "run"), str(tmp_path / "out")],
-            env=clean,
-            capture_output=True,
-            text=True,
-            timeout=300,
-            check=False,
-        )
-        assert completed.returncode == 0, completed.stderr
-        measured = json.loads(completed.stdout)
-        assert measured["tracer"] is None
-        assert measured["events"] == len(builder.events) >= 10_000
-        timings: list[list[float]] = measured["timings"]
-        record_property("ingest_10k_wall_s", [round(wall, 3) for wall, _ in timings])
-        record_property("ingest_10k_cpu_s", [round(cpu, 3) for _, cpu in timings])
-        print(f"\n10k-event ingest (wall s, cpu s): {timings}")  # noqa: T201 - benchmark record
-        best_wall = min(wall for wall, _ in timings)
-        assert best_wall < 2.0, f"10k-event ingest took {timings} (wall, cpu) seconds"
 
 
 # --------------------------------------------------------------------------- .eval context

@@ -10,6 +10,8 @@
   Docker and the sandbox image and *fail* with instructions if either is missing
   (a silently skipped suite would read as green), and every one of their tests must
   leave zero harness containers behind.
+* Benchmarks record their timings as ``nfr4_*`` test properties; the terminal summary
+  prints them, so every local run and CI log keeps the measurement, pass or fail.
 """
 
 import socket
@@ -31,6 +33,7 @@ _DIRECTORY_MARKERS: dict[str, pytest.MarkDecorator] = {
 }
 _CONTAINER_SUITES = frozenset({"integration", "security", "fault_injection"})
 HARNESS_LABEL = "label=swarm.harness=true"
+BENCHMARK_PROPERTY_PREFIX = "nfr4_"
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -46,6 +49,22 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
             item.add_marker(marker)
         if top_level in _CONTAINER_SUITES:
             item.add_marker(pytest.mark.usefixtures("container_suite_guards"))
+
+
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    """Print every benchmark timing recorded in this session."""
+    lines = [
+        f"{report.nodeid}: {name} = {value}"
+        for reports in terminalreporter.stats.values()
+        for report in reports
+        if isinstance(report, pytest.TestReport) and report.when == "call"
+        for name, value in report.user_properties
+        if name.startswith(BENCHMARK_PROPERTY_PREFIX)
+    ]
+    if lines:
+        terminalreporter.section("NFR-4 benchmark timings")
+        for line in lines:
+            terminalreporter.write_line(line)
 
 
 @pytest.fixture(autouse=True)

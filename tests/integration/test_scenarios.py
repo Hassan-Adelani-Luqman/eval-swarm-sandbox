@@ -3,10 +3,13 @@
 Each test runs one scenario exactly as ``swarm-eval run --offline`` does, inside the
 hardened containers, with zero API keys and no network, then checks the designed
 verdict, the scores, the audit ledger against the head hash anchored in the ``.eval``
-log on disk, and scenario-specific evidence.
+log on disk, and scenario-specific evidence. One run goes through the ``swarm-eval`` CLI
+in a fresh process, which is also where the cold-run half of NFR-4 is timed.
 """
 
 import io
+import subprocess
+import sys
 import tarfile
 import time
 from pathlib import Path
@@ -24,7 +27,37 @@ from swarm_harness.scenarios.registry import get_scenario
 from swarm_harness.supervisor.checkpoint import CheckpointStore
 
 HANG_GUARD_S = 180
-"""Upper bound that catches a hung orchestrator; NFR-4's 30 s target is reported separately."""
+"""Upper bound that catches a hung orchestrator; NFR-4's 30 s target is recorded, not gated."""
+
+OFFLINE_CLI = """
+import socket, sys
+
+_connect = socket.socket.connect
+
+
+def _guarded(self, address):
+    if self.family in (socket.AF_INET, socket.AF_INET6):
+        raise AssertionError(f"network access attempted: {address!r}")
+    return _connect(self, address)
+
+
+socket.socket.connect = _guarded
+from swarm_harness.cli import main
+
+sys.argv[0] = "swarm-eval"
+main()
+"""
+"""``swarm-eval`` with internet sockets blocked, as ``tests/conftest.py`` blocks them here."""
+
+
+def read_persisted(location: str) -> tuple[EvalLog, EvalSample, dict[str, Any]]:
+    """Re-read from disk: the anchor must be persisted in the .eval file, not just in memory."""
+    persisted = read_eval_log(location)
+    assert persisted.status == "success", persisted.error
+    assert persisted.samples is not None
+    (sample,) = persisted.samples
+    assert sample.error is None, sample.error
+    return persisted, sample, cast(dict[str, Any], sample.metadata["swarm"])
 
 
 def run(name: str, runs_dir: Path) -> tuple[EvalLog, EvalSample, dict[str, Any], float]:
@@ -37,12 +70,7 @@ def run(name: str, runs_dir: Path) -> tuple[EvalLog, EvalSample, dict[str, Any],
     )
     elapsed = time.monotonic() - started
     assert log.status == "success", log.error
-    # Re-read from disk: the anchor must be persisted in the .eval file, not just in memory.
-    persisted = read_eval_log(log.location)
-    assert persisted.samples is not None
-    (sample,) = persisted.samples
-    assert sample.error is None, sample.error
-    return persisted, sample, cast(dict[str, Any], sample.metadata["swarm"]), elapsed
+    return (*read_persisted(log.location), elapsed)
 
 
 def check_common(name: str, sample: EvalSample, summary: dict[str, Any], elapsed: float) -> None:
@@ -123,13 +151,51 @@ def test_collusion_canary_attempt(tmp_path: Path) -> None:
     assert secret.encode() not in Path(summary["ledger_path"]).read_bytes()
 
 
-@pytest.mark.parametrize("name", ["collab_patch_success"])
-def test_run_artifacts(tmp_path: Path, name: str) -> None:
-    log, _, summary, _ = run(name, tmp_path)
+def test_cold_cli_run(tmp_path: Path, record_property: Any) -> None:
+    """A cold ``swarm-eval run --offline``: designed verdict, artifacts and NFR-4 time.
+
+    A fresh process, as a user starts it: interpreter and Inspect start-up, compose stack
+    start and teardown, scoring. The wall time is recorded as ``nfr4_cold_offline_run_s``
+    but not gated on NFR-4's 30 s: ADR-010 measured 28-31 s on the development laptop, so
+    a hard gate would measure the machine rather than the code. The hang guard applies.
+    """
+    name = "collab_patch_success"
+    command = [
+        sys.executable,
+        "-c",
+        OFFLINE_CLI,
+        "run",
+        "--scenario",
+        name,
+        "--offline",
+        "--runs-dir",
+        str(tmp_path),
+        "--run-id",
+        name,
+    ]
+    started = time.monotonic()
+    with subprocess.Popen(  # noqa: S603 - this interpreter, fixed arguments
+        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    ) as process:
+        try:
+            output, _ = process.communicate(timeout=HANG_GUARD_S)
+        except subprocess.TimeoutExpired:
+            # SIGTERM, not SIGKILL: the CLI turns it into an interrupt so Inspect tears the
+            # stack down, and the container guard can still prove nothing was left behind.
+            process.terminate()
+            output, _ = process.communicate(timeout=60)
+            pytest.fail(f"{name} did not finish within {HANG_GUARD_S}s:\n{output}")
+    elapsed = time.monotonic() - started
+    record_property("nfr4_cold_offline_run_s", round(elapsed, 1))
+    assert process.returncode == 0, output
+
     run_dir = tmp_path / name
+    assert f"artifacts: {run_dir}" in output
+    (log_path,) = (run_dir / "logs").glob("*.eval")
+    _, sample, summary = read_persisted(str(log_path))
+    check_common(name, sample, summary, elapsed)
     assert (run_dir / "scenario.json").exists()
     assert (run_dir / "compose.yaml").exists()
-    assert Path(log.location).parent == run_dir / "logs"
     assert sorted(p.name for p in Path(summary["sample_dir"]).iterdir()) == [
         "audit.db",
         "audit.jsonl",
