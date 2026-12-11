@@ -270,6 +270,52 @@ class TestScopedBash:
         assert "[output flood: the command was stopped]" in output
         assert harness.results()[0]["output_flood"] is True
 
+    async def test_failed_refresh_after_success_does_not_crash_the_sample(
+        self, harness: Harness
+    ) -> None:
+        """E.g. a fork bomb leaves no room for the refresh: the tool must still return."""
+        run_ok = json.dumps(
+            {
+                "ok": True,
+                "exit_code": 0,
+                "stdout_b64": "",
+                "stderr_b64": "",
+                "stdout_bytes": 0,
+                "stderr_bytes": 0,
+                "truncated": False,
+                "timed_out": False,
+                "output_flood": False,
+                "duration_s": 0.1,
+                "oom_kill_before": 0,
+                "oom_kill_after": 0,
+            }
+        )
+        harness.sandbox.inject(
+            exec_result(0, run_ok),
+            exec_result(1, "", "fork: retry: Resource temporarily unavailable"),
+        )
+        output = await call(harness.tool(scoped_bash), command="true")
+        assert output.startswith("exit code: 0")
+        assert harness.results()[0]["status"] == "ok"
+
+    async def test_failed_refresh_after_a_write_does_not_crash_the_sample(
+        self, harness: Harness
+    ) -> None:
+        write_ok = json.dumps(
+            {
+                "ok": True,
+                "resolved": str(harness.shared / "a.txt"),
+                "created": True,
+                "pre_sha256": None,
+                "pre_size": None,
+                "post_sha256": "0" * 64,
+                "post_size": 1,
+            }
+        )
+        harness.sandbox.inject(exec_result(0, write_ok), SandboxUnavailableError("gone"))
+        output = await call(harness.file_tool(scoped_write_file), path="a.txt", content="x")
+        assert output.startswith("Wrote 1 bytes")
+
     async def test_helper_operation_error(self, harness: Harness) -> None:
         context = harness.contexts["coder"]
         context.working_dir = str(harness.tmp / "missing-dir")

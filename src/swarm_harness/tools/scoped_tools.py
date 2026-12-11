@@ -26,6 +26,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Protocol
 
+import structlog
 from inspect_ai.tool import Tool, ToolError, tool
 from inspect_ai.util import OutputLimitExceededError, SandboxUnavailableError
 from pydantic import JsonValue
@@ -58,6 +59,8 @@ from swarm_harness.tools.helper_client import (
 from swarm_harness.tools.path_guard import ContainerPathGuard, PathRejectedError, lexically_within
 from swarm_harness.tools.sandbox_helper import DEFAULT_MEMORY_EVENTS
 from swarm_harness.tools.workspace import SHARED_ROOT, WorkspaceTracker
+
+_log = structlog.get_logger(__name__)
 
 EXEC_GRACE_S: Final = 15
 """Extra exec backstop beyond a command's own timeout (the helper enforces the latter)."""
@@ -249,6 +252,21 @@ def _file_mutation_payload(
     return payload | (extra or {})
 
 
+async def _attribute_changes(
+    invocation: ToolInvocation, *, via: str
+) -> tuple[list[FileChange], tuple[PolicyFinding, ...]]:
+    """Record the call's workspace changes; never let a failed refresh crash the sample.
+
+    If the sandbox cannot run the refresh (e.g. its process table is full), the changes
+    stay unrecorded here and the turn-end snapshot attributes them as unattributed.
+    """
+    try:
+        return await _record_workspace_changes(invocation, via=via)
+    except (HelperError, *_SANDBOX_ERRORS) as exc:
+        _log.warning("tools.refresh_failed", call_id=invocation.call_id, error=str(exc))
+        return [], ()
+
+
 async def _record_workspace_changes(
     invocation: ToolInvocation, *, via: str
 ) -> tuple[list[FileChange], tuple[PolicyFinding, ...]]:
@@ -412,13 +430,8 @@ def scoped_bash(
                 failure = await _classify_failure(context, exc)
                 changes: list[FileChange] = []
                 violations: tuple[PolicyFinding, ...] = ()
-                if context.shared_writable:
-                    try:  # attribute whatever the command changed before it died
-                        changes, violations = await _record_workspace_changes(
-                            invocation, via="scoped_bash"
-                        )
-                    except (HelperError, *_SANDBOX_ERRORS):
-                        pass
+                if context.shared_writable:  # attribute what it changed before it died
+                    changes, violations = await _attribute_changes(invocation, via="scoped_bash")
                 invocation.finish(
                     _status_for(failure),
                     fault=failure,
@@ -430,7 +443,7 @@ def scoped_bash(
             fault = classify_run(response, service=context.service)
             changes, violations = [], ()
             if context.shared_writable:
-                changes, violations = await _record_workspace_changes(invocation, via="scoped_bash")
+                changes, violations = await _attribute_changes(invocation, via="scoped_bash")
 
         if fault is not None:
             status = _status_for(fault)
@@ -613,7 +626,7 @@ def scoped_write_file(
             resolved = str(response["resolved"])
             violations: tuple[PolicyFinding, ...] = ()
             if lexically_within(resolved, context.workspace.root):
-                _, violations = await _record_workspace_changes(invocation, via="scoped_write_file")
+                _, violations = await _attribute_changes(invocation, via="scoped_write_file")
             else:
                 _record_private_write(invocation, response)
 
