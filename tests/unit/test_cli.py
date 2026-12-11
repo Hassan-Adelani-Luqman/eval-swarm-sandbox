@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import structlog
 from typer.testing import CliRunner
 
 from swarm_harness import __version__, cli
@@ -54,6 +55,34 @@ def run_dir(tmp_path: Path) -> Path:
                 payload={"turn": turn},
             )
     return tmp_path
+
+
+@pytest.fixture
+def default_structlog() -> Any:
+    yield
+    structlog.reset_defaults()
+
+
+def test_host_log_events_are_json_lines_on_stderr(
+    default_structlog: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """NFR-6: once any command starts, host log events are structured JSON on stderr."""
+    assert runner.invoke(app, ["list-scenarios"]).exit_code == 0
+    capsys.readouterr()
+
+    structlog.get_logger("swarm_harness.test").warning("swarm.example", call_id="c-1", attempt=2)
+    out, err = capsys.readouterr()
+
+    assert out == ""
+    (line,) = err.splitlines()
+    record = json.loads(line)
+    assert record.pop("timestamp").endswith("Z")
+    assert record == {
+        "event": "swarm.example",
+        "level": "warning",
+        "call_id": "c-1",
+        "attempt": 2,
+    }
 
 
 class TestVerifyLedger:

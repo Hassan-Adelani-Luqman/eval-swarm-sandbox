@@ -8,12 +8,14 @@ import asyncio
 import json
 import os
 import signal
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from types import FrameType
 from typing import Annotated, Any
 
+import structlog
 import typer
 from inspect_ai import eval as inspect_eval
 from inspect_ai.log import EvalLog
@@ -38,6 +40,29 @@ app = typer.Typer(
 )
 
 
+def _stderr_logger(*_args: Any) -> structlog.PrintLogger:
+    # Resolved per logger, not once: a replaced sys.stderr (pytest, CliRunner) is honoured.
+    return structlog.PrintLogger(sys.stderr)
+
+
+def configure_logging() -> None:
+    """Render host log events as one JSON object per line on stderr (NFR-6).
+
+    Each line carries the event name, level, a UTC ISO-8601 timestamp and the event's
+    fields. stdout stays free for command output such as ``analyze --json``.
+    """
+    structlog.configure(
+        processors=[
+            structlog.processors.add_log_level,
+            structlog.processors.TimeStamper(fmt="iso", utc=True),
+            structlog.processors.format_exc_info,
+            structlog.processors.JSONRenderer(sort_keys=True),
+        ],
+        logger_factory=_stderr_logger,
+        cache_logger_on_first_use=False,
+    )
+
+
 def _print_version(value: bool) -> None:
     if value:
         typer.echo(__version__)
@@ -46,7 +71,7 @@ def _print_version(value: bool) -> None:
 
 @app.callback()
 def root(
-    version: Annotated[
+    _version: Annotated[
         bool,
         typer.Option(
             "--version",
@@ -57,6 +82,7 @@ def root(
     ] = False,
 ) -> None:
     """Multi-agent evaluation sandbox, supervision harness and oversight analyzer."""
+    configure_logging()
 
 
 @app.command("verify-ledger")
