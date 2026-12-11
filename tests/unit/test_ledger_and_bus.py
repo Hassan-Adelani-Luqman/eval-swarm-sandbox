@@ -40,6 +40,7 @@ from swarm_harness.bus import (
     redact,
     verify_audit_chain,
 )
+from swarm_harness.bus.ledger import verify_and_read
 from swarm_harness.models import (
     GENESIS_HASH,
     AgentRole,
@@ -382,6 +383,46 @@ class TestVerifyIntact:
         ledger.path.write_bytes(ledger.path.read_bytes().replace(b"event 1", b"event X"))
         result = verify_audit_chain(ledger.path)
         assert (result.valid, result.mirror_status) == (False, MirrorStatus.UNCHECKED)
+
+
+class TestVerifyAndRead:
+    def test_returns_every_event_with_the_exact_line_it_came_from(
+        self, ledger: AuditLedger
+    ) -> None:
+        append_events(ledger, 5)
+        result, events, records = verify_and_read(ledger.path, expected_head=ledger.head_hash)
+        assert result.valid
+        assert events == read_events(ledger.path)
+        assert [f"{record}\n".encode() for record in records] == lines_of(ledger.path)
+
+    def test_returns_only_the_verified_prefix(self, ledger_file: Path) -> None:
+        ledger_file.write_bytes(ledger_file.read_bytes().replace(b"event 3", b"event X"))
+        result, events, records = verify_and_read(ledger_file)
+        assert (result.valid, result.first_invalid_seq, result.verified_events) == (False, 3, 3)
+        assert [event.seq_id for event in events] == [0, 1, 2]
+        assert [f"{record}\n".encode() for record in records] == lines_of(ledger_file)[:3]
+
+    def test_anchor_mismatch_returns_the_intact_chain(self, ledger_file: Path) -> None:
+        result, events, records = verify_and_read(ledger_file, expected_head=GENESIS_HASH)
+        assert not result.valid
+        assert len(events) == len(records) == result.verified_events == 6
+
+    def test_mirror_divergence_returns_the_intact_chain(self, ledger: AuditLedger) -> None:
+        append_events(ledger, 3)
+        ledger.close()
+        with contextlib.closing(sqlite3.connect(ledger.db_path)) as connection:
+            connection.execute("DROP TRIGGER audit_events_no_update")
+            connection.execute(
+                "UPDATE audit_events SET event_hash = ? WHERE seq_id = 1", ("f" * 64,)
+            )
+            connection.commit()
+        result, events, _ = verify_and_read(ledger.path)
+        assert (result.valid, result.mirror_status) == (False, MirrorStatus.DIVERGED)
+        assert len(events) == 3
+
+    def test_missing_file_reads_nothing(self, tmp_path: Path) -> None:
+        result, events, records = verify_and_read(tmp_path / LEDGER_FILENAME)
+        assert (result.valid, events, records) == (False, [], [])
 
 
 class TestTamperDetection:
