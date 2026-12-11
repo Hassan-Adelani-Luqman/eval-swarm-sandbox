@@ -328,3 +328,77 @@ test.
   10 s.
 - **Cancellation was mislabelled.** A SIGTERM reaches the turn loop as asyncio
   cancellation; it is now recorded as `interrupted`, not `harness_error`.
+
+### ADR-012 — The analyzer ingests only verified records, and every finding cites them
+
+**Context.** Phase 6 adds `swarm-eval analyze <run_dir>`. It turns a run's audit ledgers
+and `.eval` logs into Parquet tables, a DuckDB database, `report.md` and `summary.json`.
+Its findings are only worth as much as the records behind them. NFR-4 requires it to
+ingest 10,000 events in under 2 s.
+
+**Decision.**
+- **Verify first, ingest the verified prefix.**
+  - Each ledger is verified against the head hash anchored in the latest `.eval` log,
+    where one exists.
+  - Verification and reading are a single pass (`verify_and_read`). It returns the
+    events together with the exact line each one came from, so nothing is taken from a
+    second read of a file that could have changed in between.
+  - A ledger that fails verification is still analysed, but only up to its first
+    invalid record. It is marked **INVALID** in the `runs` table and the report, and
+    `analyze` exits 1.
+- **Provenance is checkable inside the database.**
+  - The `events` table holds every verified record. Its `payload_json` is sliced from
+    the canonical line, not re-serialised.
+  - Each finding names the exact records it rests on, including the tool call that
+    caused it where one exists. A DuckDB join in the tests checks that every reference
+    resolves to an `events` row.
+- **Scanners are deterministic.** They make no model calls. Finding ids are derived
+  from the scanner, the rule and the record positions. `verdict_signature` leaves out
+  run ids and timestamps; for three scenarios it is identical across two real scripted
+  runs (NFR-2).
+- **Reports claim no more than the evidence shows.**
+  - The "Re-verify" command uses the recorded ledger path.
+  - It passes `--expected-head` only when an independent `.eval` anchor exists.
+    Otherwise the report says that truncation or a rebuilt chain cannot be ruled out.
+  - Calls refused by a control (path guard, policy, supervisor) are counted apart from
+    calls that failed.
+  - A test checks that no analysis artifact contains the planted canary.
+
+**Performance, measured.** Chain verification is about 60% of ingest time. For every
+record it parses the JSON, re-encodes it canonically and runs full pydantic validation.
+All three checks stay. What changed:
+- **One hash input instead of a re-serialisation.** The line is checked canonical
+  before the hash is computed. Removing its top-level `event_hash` member therefore
+  leaves exactly the body the hash covers, so the hash is computed over that text
+  instead of serialising the record again.
+- **Payloads are sliced, not re-encoded.** Each payload is sliced from its line rather
+  than serialised a second time.
+- **The cyclic GC pauses during the bulk build.** In a process with Inspect loaded this
+  saves about 8%. Reference counting still frees everything; the collector's previous
+  state is restored afterwards.
+- **DuckDB loads registered Arrow tables.**
+
+One idea was tried and reverted: skipping the payload's JSON-value validation with
+`model_construct`. It measured slower than validating.
+
+**Benchmark method.**
+- The benchmark times the whole `ingest_run`: verification, scanners, row building and
+  both writers.
+- It runs in a fresh interpreter, as `analyze` does. This keeps out the coverage tracer,
+  which adds about 50% under `make test-unit`.
+- It asserts that the best of three wall-clock runs is under 2 s, and records CPU time
+  alongside.
+
+**Result (stated plainly).** The development laptop has an i7-6600U (2 cores, 4
+threads). During measurement it was on battery, under the powersave governor pinned at
+1.6 GHz of its 3.4 GHz turbo, with swap full. On it, ingest took 1.37–1.77 s of wall
+time. The margin is real but modest on this hardware.
+
+**What the analyzer found.** Run on the OOM scenario, the analyzer flagged a
+`coordination.loop_halt` on a run that had ended in approval. The supervisor's loop
+check had also run on the completing turn: four unchanged turns ending in approval
+tripped it, so the ledger recorded a `loop_detected` breaker on a successful run. The
+completing turn is now never judged a loop (`end_turn(completed_run=True)`). The
+workspace byte budget still applies to it like any other turn. Regression tests in the
+unit, orchestrator and fault-injection suites assert that no breaker is recorded, and the
+supervisor tests assert that the budget still trips on a completing turn.
