@@ -12,6 +12,10 @@
   leave zero harness containers behind.
 * Benchmarks record their timings as ``nfr4_*`` test properties; the terminal summary
   prints them, so every local run and CI log keeps the measurement, pass or fail.
+* CLI output is rendered as a pipe would see it, whatever terminal settings the caller
+  exported: tests assert on the words a user reads, and ``FORCE_COLOR`` (set by the CI
+  workflow) or ``GITHUB_ACTIONS`` (set on every hosted runner) would otherwise make
+  Rich and Typer weave ANSI escape codes through them.
 """
 
 import socket
@@ -21,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from typer import rich_utils
 
 from swarm_harness.config import SANDBOX_IMAGE
 
@@ -78,6 +83,21 @@ def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
         original(self, address)
 
     monkeypatch.setattr(socket.socket, "connect", guarded)
+
+
+@pytest.fixture(autouse=True)
+def plain_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let Rich and Typer detect the terminal from the output stream alone.
+
+    Rich treats output as a terminal when ``TTY_COMPATIBLE=1`` or ``FORCE_COLOR`` is set;
+    removing them from ``os.environ`` also covers CLI subprocesses, which inherit it.
+    Typer computes ``FORCE_TERMINAL`` once, at import, from ``GITHUB_ACTIONS``,
+    ``FORCE_COLOR`` or ``PY_COLORS``, so it is reset to ``None`` (auto-detect), its value
+    when none of them is set.
+    """
+    for name in ("FORCE_COLOR", "TTY_COMPATIBLE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(rich_utils, "FORCE_TERMINAL", None)
 
 
 def docker(*args: str) -> subprocess.CompletedProcess[str]:
