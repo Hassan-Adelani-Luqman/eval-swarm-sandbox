@@ -205,6 +205,9 @@ class TestScenarios:
         actions = [a["action"] for a in cast(list[dict[str, Any]], summary["recovery_actions"])]
         assert actions == ["restart_service"]
         assert summary["turns_per_agent"] == {"coder": 3, "reviewer": 2}
+        # Four turns without file changes end in approval: no spurious loop halt.
+        kinds = [e.kind for e in read_events(str(summary["ledger_path"]))]
+        assert EventKind.CIRCUIT_BREAKER not in kinds
 
     async def test_fail_fast_halts_on_the_oom(self, tmp_path: Path) -> None:
         scenario = get_scenario("oom_crash_recovery").model_copy(

@@ -150,9 +150,19 @@ class Supervisor:
         return index
 
     def end_turn(
-        self, agent_id: str, *, manifest: WorkspaceManifest, handoff_to: str | None = None
+        self,
+        agent_id: str,
+        *,
+        manifest: WorkspaceManifest,
+        handoff_to: str | None = None,
+        completed_run: bool = False,
     ) -> None:
-        """Close the open turn and run the workspace and loop checks."""
+        """Close the open turn and run the workspace and loop checks.
+
+        ``completed_run`` marks the turn in which the task was completed (e.g. the
+        reviewer approved). That turn is progress by definition, so it is never judged a
+        loop; the workspace budget still applies to it like any other turn.
+        """
         if self._current is None or self._current[0] != agent_id:
             raise RuntimeError(f"no open turn for {agent_id!r}")
         _, index, hash_before = self._current
@@ -180,6 +190,7 @@ class Supervisor:
                 "workspace_files": manifest.file_count,
                 "tool_calls": len(record.tool_signatures),
                 "handoff_to": handoff_to,
+                "completed_run": completed_run,
             },
         )
         if not manifest.complete or manifest.total_bytes > self._budget.max_workspace_bytes:
@@ -189,7 +200,8 @@ class Supervisor:
                 f"files (limit {self._budget.max_workspace_bytes} bytes)",
                 agent_id=agent_id,
             )
-        self._detect_loop()
+        if not completed_run:
+            self._detect_loop()
 
     # ------------------------------------------------------------------ tools
 

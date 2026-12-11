@@ -71,11 +71,16 @@ def outcome(status: ToolStatus, *, violations: Sequence[PolicyFinding] = ()) -> 
 
 
 def turn(
-    supervisor: Supervisor, agent: str, *, after: WorkspaceManifest, handoff: str | None = None
+    supervisor: Supervisor,
+    agent: str,
+    *,
+    after: WorkspaceManifest,
+    handoff: str | None = None,
+    completed_run: bool = False,
 ) -> int | None:
     index = supervisor.begin_turn(agent, manifest_hash=EMPTY.manifest_hash)
     if index is not None:
-        supervisor.end_turn(agent, manifest=after, handoff_to=handoff)
+        supervisor.end_turn(agent, manifest=after, handoff_to=handoff, completed_run=completed_run)
     return index
 
 
@@ -169,11 +174,16 @@ class TestBudgets:
         ],
         ids=["over-size", "walk-incomplete"],
     )
+    @pytest.mark.parametrize("completed_run", [False, True], ids=["mid-run", "completing-turn"])
     def test_workspace_budget(
-        self, ledger: AuditLedger, clock: FakeClock, manifest: WorkspaceManifest
+        self,
+        ledger: AuditLedger,
+        clock: FakeClock,
+        manifest: WorkspaceManifest,
+        completed_run: bool,
     ) -> None:
         supervisor = make_supervisor(ledger, clock, max_workspace_bytes=1024)
-        turn(supervisor, "coder", after=manifest)
+        turn(supervisor, "coder", after=manifest, completed_run=completed_run)
         assert supervisor.halt_reason is CircuitBreakerReason.BUDGET_WORKSPACE_BYTES
 
 
@@ -259,6 +269,18 @@ class TestLoopDetection:
             supervisor.end_turn("coder", manifest=EMPTY)
         assert supervisor.halt_reason is CircuitBreakerReason.LOOP_DETECTED
         assert breaker_events(ledger)[0]["evidence"]["patterns"] == []  # type: ignore[index,call-overload]
+
+    @pytest.mark.parametrize("completed_run", [False, True])
+    def test_the_completing_turn_is_never_judged_a_loop(
+        self, ledger: AuditLedger, clock: FakeClock, completed_run: bool
+    ) -> None:
+        supervisor = make_supervisor(ledger, clock, loop_window_turns=2)
+        turn(supervisor, "coder", after=EMPTY, handoff="reviewer")
+        turn(supervisor, "reviewer", after=EMPTY, completed_run=completed_run)
+        # Two unchanged turns fill the window: a loop, unless the second completed the run.
+        assert supervisor.halted is not completed_run
+        ends = [e.payload for e in ledger.events() if e.kind is EventKind.TURN_END]
+        assert [end["completed_run"] for end in ends] == [False, completed_run]
 
     def test_any_workspace_progress_prevents_a_loop(
         self, ledger: AuditLedger, clock: FakeClock

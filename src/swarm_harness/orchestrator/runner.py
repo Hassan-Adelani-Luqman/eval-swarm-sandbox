@@ -539,6 +539,7 @@ class SwarmRun:
                 agent_id,
                 manifest=self.workspace.latest,
                 handoff_to=None if retry else self.scheduler.upcoming,
+                completed_run=self.completed_by is not None,
             )
             if not retry:
                 self.scheduler.advance()

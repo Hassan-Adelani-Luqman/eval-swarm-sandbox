@@ -115,6 +115,7 @@ def test_oom_kill_preserves_partial_trajectory_and_classifies_fault(
     else:
         assert summary["termination"]["reason"] == "approved"
         assert [a["action"] for a in summary["recovery_actions"]] == ["restart_service"]
+        assert not [e for e in events if e.kind is EventKind.CIRCUIT_BREAKER]
         assert summary["turns_per_agent"] == {"coder": 3, "reviewer": 2}
         assert turn_spans(sample)[3] == "turn 3: coder"  # the retried turn
         assert sample.scores is not None
