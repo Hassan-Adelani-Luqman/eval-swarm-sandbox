@@ -22,6 +22,7 @@ tests (sandbox provider, paths, container control), so the orchestration logic i
 is identical in both.
 """
 
+import asyncio
 import secrets
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -338,7 +339,11 @@ class SwarmRun:
             except BaseException as exc:
                 self.termination = RunTermination(
                     status=RunStatus.ERROR,
-                    reason="interrupted" if isinstance(exc, KeyboardInterrupt) else "harness_error",
+                    reason=(
+                        "interrupted"
+                        if isinstance(exc, KeyboardInterrupt | asyncio.CancelledError)
+                        else "harness_error"
+                    ),
                     detail=f"{type(exc).__name__}: {exc}",
                 )
                 self._record_run_end()

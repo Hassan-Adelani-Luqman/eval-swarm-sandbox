@@ -8,6 +8,7 @@ gigabyte on the test machine. The suite-wide ``no_network`` fixture (tests/conft
 makes any internet connection fail, proving the offline path needs none.
 """
 
+import asyncio
 import json
 import os
 import sys
@@ -330,8 +331,12 @@ class TestWorkspaceIntegrity:
 class TestInterruption:
     @pytest.mark.parametrize(
         ("exception", "reason"),
-        [(KeyboardInterrupt("SIGTERM"), "interrupted"), (RuntimeError("bug"), "harness_error")],
-        ids=["interrupt", "harness-error"],
+        [
+            (KeyboardInterrupt("SIGTERM"), "interrupted"),
+            (asyncio.CancelledError("cancelled"), "interrupted"),
+            (RuntimeError("bug"), "harness_error"),
+        ],
+        ids=["interrupt", "cancellation", "harness-error"],
     )
     async def test_interruption_is_recorded_before_it_propagates(
         self, tmp_path: Path, exception: BaseException, reason: str
