@@ -55,7 +55,7 @@ make ui-build && make serve                # then open http://127.0.0.1:8000
 
 `analyze` verifies the ledger against the head hash anchored in the `.eval` log, then
 writes Parquet tables, a DuckDB database, `report.md` and `summary.json` to
-`runs/<run_id>/analysis/`. The report ends with the exact `swarm-eval verify-ledger`
+`runs/<run_id>/analysis/`. The report includes the exact `swarm-eval verify-ledger`
 command to re-check the ledger yourself. The UI shows the integrity verdict, budget use,
 a timeline per agent, the message flow, workspace changes and findings. Clicking any
 finding, event or message opens the raw ledger record behind it.

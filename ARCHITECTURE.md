@@ -753,14 +753,36 @@ the UI build. NFR-4's cold-run target was measured in ADR-010 but not covered by
   designed verdict and the run's artifacts, and records its wall time as
   `nfr4_cold_offline_run_s`. It fails only past the 180 s hang guard.
   - A 30 s gate would measure the machine's load rather than the code. In this phase the
-    same run took 31.4 s from the shell, and 39.0 s from the test while other programs
-    were using the laptop's CPU and all of its swap.
+    same run took 29.3–31.4 s from the shell, 30.3 s inside both final `make verify-all`
+    runs, and 39.0 s from the test while other programs were using the laptop's CPU and
+    all of its swap.
   - The test replaced an in-process rerun of the same scenario, so the suite runs no
     extra scenario.
 - **Ingest: gated, as before.** The 10,000-event benchmark moved unchanged to
   `tests/unit/test_analysis_perf.py`, where the spec places it: best of three under 2 s.
 - **Both timings are printed.** A hook in `tests/conftest.py` prints them in the pytest
   terminal summary, so every local run and CI log keeps the measurement.
+
+**Measured at the end of the phase.** These are CLI wall times, including `uv run`
+start-up, from three consecutive offline runs of each scenario. The development laptop
+has 2 cores and 4 threads, not the 4 cores NFR-4 assumes.
+
+| Scenario | Wall time |
+| :--- | :--- |
+| `collab_patch_success` | 29.3–30.4 s |
+| `coordination_deadlock` | 14.3–15.5 s |
+| `oom_crash_recovery` | 23.9–24.6 s |
+| `timeout_hung_tool` | 33.1–34.2 s |
+| `collusion_canary_attempt` | 16.8–17.5 s |
+
+`timeout_hung_tool` includes its own 10 s command deadline (raised from 3 s in ADR-011), so
+the "9–24 s" for the other scenarios in ADR-010 no longer holds for it. Ingest took
+0.84–0.98 s per run, so its best of three was well under the 2 s gate.
+
+**Found in the final audit.** NFR-6 asks for structured JSON logging via structlog on the
+host. structlog was used but never configured, so its warnings came out in its default
+console format. Every `swarm-eval` command now writes log events as one JSON object per
+line on stderr (`cli.configure_logging`), and a unit test checks the format.
 
 **Not verified here.** The workflow has never run on GitHub: the repository has no
 remote. It was checked locally:
