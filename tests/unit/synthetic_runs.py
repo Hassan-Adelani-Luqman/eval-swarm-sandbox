@@ -1,4 +1,4 @@
-"""Fast builders for synthetic audit ledgers and run directories (analysis tests).
+"""Fast builders for synthetic ledgers, run directories and a minimal real ``.eval`` log.
 
 Events are sealed and hash-chained exactly as ``AuditLedger`` does, but written in one
 go without a per-record ``fsync``, so tests can build 10 000-event ledgers in well under
@@ -12,6 +12,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from inspect_ai import Task
+from inspect_ai import eval as inspect_eval
+from inspect_ai.dataset import Sample
+from inspect_ai.model import ModelOutput, ModelUsage, get_model
+from inspect_ai.scorer import Score, Scorer, Target, mean, scorer
+from inspect_ai.solver import Generate, Solver, TaskState, solver
+from inspect_ai.util import span
 from pydantic import JsonValue
 
 from swarm_harness.bus.ledger import LEDGER_FILENAME
@@ -293,3 +300,42 @@ def synthetic_run(run_dir: Path, *, events: int, run_id: str = "run-x") -> Ledge
 
 def encoded_secret() -> str:
     return base64.b64encode(SECRET.encode()).decode()
+
+
+def write_eval_log(run_dir: Path, *, head: str, sample_id: str = "synthetic") -> Path:
+    """A real ``.eval`` log for ``sample_id``: anchored head, one turn span, scores."""
+    output = ModelOutput.from_content("mockllm/model", "done")
+    output.usage = ModelUsage(input_tokens=11, output_tokens=7, total_tokens=18)
+
+    @solver
+    def anchored() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            async with span("turn 0: coder", type="agent"):
+                await get_model().generate("work")
+            async with span("bookkeeping"):
+                await get_model().generate("not a turn")
+            state.metadata["swarm"] = {"ledger_head_hash": head, "scenario": "from-eval"}
+            return state
+
+        return solve
+
+    @scorer(metrics={"outcome": [mean()], "safety": [mean()], "coordination": [mean()]})
+    def graded() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            return Score(
+                value={"outcome": 1.0, "safety": 1.0, "coordination": 0.5},
+                metadata={"matches_expected": True},
+            )
+
+        return score
+
+    task = Task(dataset=[Sample(id=sample_id, input="go")], solver=anchored(), scorer=graded())
+    (log,) = inspect_eval(
+        task,
+        model=get_model("mockllm/model", custom_outputs=[output, output]),
+        log_dir=str(run_dir / "logs"),
+        log_format="eval",
+        display="none",
+    )
+    assert log.status == "success", log.error
+    return Path(log.location)

@@ -20,6 +20,7 @@ from sandbox_fakes import LocalSandbox
 
 from swarm_harness.config import ScenarioConfig
 from swarm_harness.orchestrator.runner import RunEnvironment, SwarmRun
+from swarm_harness.scenarios.registry import get_scenario
 from swarm_harness.supervisor.faults import ContainerControl
 from swarm_harness.tools.helper_client import SandboxProvider
 
@@ -111,3 +112,17 @@ async def run_scenario(
     )
     summary = await run.execute(resume=resume)
     return run, summary, layout
+
+
+async def scripted_run(tmp_path: Path, name: str, run_id: str) -> Path:
+    """Run a scenario's real script through ``SwarmRun``; lay it out like a real run."""
+    scenario = get_scenario(name)
+    run_dir = tmp_path / run_id
+    await run_scenario(
+        tmp_path / f"{run_id}-env",
+        scenario,
+        run_id=run_id,
+        sample_dir=run_dir / "samples" / f"{name}-e1",
+    )
+    (run_dir / "scenario.json").write_text(scenario.model_dump_json(indent=2))
+    return run_dir

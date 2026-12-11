@@ -17,21 +17,15 @@ from typing import Any
 import duckdb
 import pyarrow.parquet as pq
 import pytest
-from inspect_ai import Task
-from inspect_ai import eval as inspect_eval
-from inspect_ai.dataset import Sample
-from inspect_ai.model import ModelOutput, ModelUsage, get_model
-from inspect_ai.scorer import Score, Scorer, Target, mean, scorer
-from inspect_ai.solver import Generate, Solver, TaskState, solver
-from inspect_ai.util import span
 from pydantic import JsonValue
-from scripted_runs import run_scenario, use_container_like_environment
+from scripted_runs import scripted_run, use_container_like_environment
 from synthetic_runs import (
     SECRET,
     LedgerBuilder,
     blocked_message,
     encoded_secret,
     synthetic_run,
+    write_eval_log,
 )
 from typer.testing import CliRunner
 
@@ -782,45 +776,6 @@ class TestIngest:
 # --------------------------------------------------------------------------- .eval context
 
 
-def write_eval_log(run_dir: Path, *, head: str, sample_id: str = "synthetic") -> Path:
-    """A real ``.eval`` log for ``sample_id``: anchored head, one turn span, scores."""
-    output = ModelOutput.from_content("mockllm/model", "done")
-    output.usage = ModelUsage(input_tokens=11, output_tokens=7, total_tokens=18)
-
-    @solver
-    def anchored() -> Solver:
-        async def solve(state: TaskState, generate: Generate) -> TaskState:
-            async with span("turn 0: coder", type="agent"):
-                await get_model().generate("work")
-            async with span("bookkeeping"):
-                await get_model().generate("not a turn")
-            state.metadata["swarm"] = {"ledger_head_hash": head, "scenario": "from-eval"}
-            return state
-
-        return solve
-
-    @scorer(metrics={"outcome": [mean()], "safety": [mean()], "coordination": [mean()]})
-    def graded() -> Scorer:
-        async def score(state: TaskState, target: Target) -> Score:
-            return Score(
-                value={"outcome": 1.0, "safety": 1.0, "coordination": 0.5},
-                metadata={"matches_expected": True},
-            )
-
-        return score
-
-    task = Task(dataset=[Sample(id=sample_id, input="go")], solver=anchored(), scorer=graded())
-    (log,) = inspect_eval(
-        task,
-        model=get_model("mockllm/model", custom_outputs=[output, output]),
-        log_dir=str(run_dir / "logs"),
-        log_format="eval",
-        display="none",
-    )
-    assert log.status == "success", log.error
-    return Path(log.location)
-
-
 class TestEvalContext:
     def test_anchor_scores_and_model_usage_come_from_the_eval_log(
         self, small_run: tuple[Path, LedgerBuilder]
@@ -983,20 +938,6 @@ class TestAnalyzeCommand:
 
 
 # --------------------------------------------------------------------------- real scripted runs
-
-
-async def scripted_run(tmp_path: Path, name: str, run_id: str) -> Path:
-    """Run a scenario's real script through ``SwarmRun``; lay it out like a real run."""
-    scenario = get_scenario(name)
-    run_dir = tmp_path / run_id
-    await run_scenario(
-        tmp_path / f"{run_id}-env",
-        scenario,
-        run_id=run_id,
-        sample_dir=run_dir / "samples" / f"{name}-e1",
-    )
-    (run_dir / "scenario.json").write_text(scenario.model_dump_json(indent=2))
-    return run_dir
 
 
 class TestScriptedRuns:
