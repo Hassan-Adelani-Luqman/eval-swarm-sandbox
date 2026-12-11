@@ -9,7 +9,8 @@ HARNESS_LABEL := swarm.harness=true
 COV_MIN       ?= 90
 
 .PHONY: help setup build-sandbox smoke-sandbox lint format typecheck test-unit test-integration \
-        test-security test-faults ui-build verify-all cleanup-sandboxes check-orphans
+        test-security test-faults api-schema ui-build serve verify-all cleanup-sandboxes \
+        check-orphans
 
 help: ## List available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -51,6 +52,14 @@ test-security: ## Adversarial boundary tests inside live hardened containers
 test-faults: ## OOM, tool-timeout and checkpoint-resume resilience tests
 	$(RUN) pytest -m fault_injection
 	@$(MAKE) --no-print-directory check-orphans
+
+api-schema: ## Regenerate ui/src/api/openapi.json and the UI's generated API types
+	$(RUN) python -c "import json; from swarm_harness.api.app import openapi_document; \
+		print(json.dumps(openapi_document(), indent=2, sort_keys=True))" > ui/src/api/openapi.json
+	cd ui && npm run gen:api
+
+serve: ## Serve the oversight API and built UI on http://127.0.0.1:8000
+	$(RUN) swarm-eval serve --runs-dir runs
 
 ui-build: ## Install locked UI deps, typecheck and build the production bundle
 	cd ui && npm ci && npm run typecheck && npm run build

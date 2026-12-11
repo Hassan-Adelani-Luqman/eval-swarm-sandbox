@@ -258,6 +258,71 @@ def analyze(
     raise typer.Exit(code=0 if result.integrity_ok else 1)
 
 
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+WILDCARD_HOSTS = frozenset({"0.0.0.0", "::"})  # noqa: S104 - names to recognise, not to bind
+
+
+@app.command("serve")
+def serve(
+    runs_dir: Annotated[
+        Path, typer.Option(help="Directory holding run directories (runs/<run_id>).")
+    ] = Path("runs"),
+    host: Annotated[
+        str, typer.Option(help="Interface to bind; loopback by default.")
+    ] = "127.0.0.1",
+    port: Annotated[int, typer.Option(min=1, max=65535)] = 8000,
+    ui_dir: Annotated[
+        Path | None,
+        typer.Option(help="Built UI to serve at / (default: ui/dist when it has been built)."),
+    ] = None,
+    cors_origin: Annotated[
+        list[str] | None,
+        typer.Option("--cors-origin", help="Extra origin allowed to call the API (repeatable)."),
+    ] = None,
+    allowed_host: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allowed-host",
+            help="Extra Host header to accept (repeatable); needed when binding all interfaces.",
+        ),
+    ] = None,
+) -> None:
+    """Serve the read-only oversight API, and the built UI, over analysed runs."""
+    import uvicorn  # noqa: PLC0415 - keep the web stack out of every other command's startup
+
+    from swarm_harness.api import app as oversight  # noqa: PLC0415
+
+    default_ui = Path("ui/dist").resolve()
+    ui = (
+        ui_dir.resolve()
+        if ui_dir
+        else default_ui
+        if (default_ui / "index.html").is_file()
+        else None
+    )
+    hosts = [*oversight.LOOPBACK_HOSTS, *(allowed_host or ())]
+    if host not in LOOPBACK_HOSTS | WILDCARD_HOSTS:
+        hosts.append(host)
+    application = oversight.create_app(
+        runs_dir,
+        ui_dir=ui,
+        allowed_origins=(*oversight.DEFAULT_DEV_ORIGINS, *(cors_origin or ())),
+        allowed_hosts=hosts,
+    )
+    console = Console(highlight=False, soft_wrap=True)
+    if host not in LOOPBACK_HOSTS:
+        console.print(
+            f"[bold yellow]warning:[/] binding {host} exposes every run's analysis to the "
+            "network; the API has no authentication"
+        )
+        if host in WILDCARD_HOSTS and not allowed_host:
+            console.print("  pass --allowed-host <name> for each name clients will use")
+    console.print(f"runs: {runs_dir.resolve()}")
+    console.print(f"ui:   {ui or 'not built (cd ui && npm run build)'}")
+    console.print(f"api:  http://{host}:{port}/api/runs")
+    uvicorn.run(application, host=host, port=port, log_level="info")
+
+
 @app.command("list-scenarios")
 def list_scenarios_command() -> None:
     """List the built-in scenarios."""
