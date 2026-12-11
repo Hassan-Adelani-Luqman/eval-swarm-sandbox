@@ -402,3 +402,82 @@ completing turn is now never judged a loop (`end_turn(completed_run=True)`). The
 workspace byte budget still applies to it like any other turn. Regression tests in the
 unit, orchestrator and fault-injection suites assert that no breaker is recorded, and the
 supervisor tests assert that the budget still trips on a completing turn.
+
+### ADR-013 — The oversight API is read-only by construction; the UI never lets colour carry meaning alone
+
+**Context.** Phase 7 serves analysed runs over HTTP (`swarm-eval serve`) and renders them
+for a human overseer. The API is a new attack surface: anyone who can reach its port,
+including a web page in the evaluator's browser (adversary A5 in `THREAT_MODEL.md`). The
+UI is where the evidence is read, so it must not overstate the evidence either.
+
+**Decision: the API.**
+- **Read-only by construction.**
+  - Routes are GET only.
+  - DuckDB is opened `read_only` with `enable_external_access=false`, so even a query
+    could neither write nor reach any other file.
+  - Every statement is a module-level constant with `?` parameters. A unit test checks
+    this statically by walking the module's syntax tree.
+- **Paths stay inside the runs root.** A run id must match a strict pattern and resolve,
+  symlinks followed, to a direct child of the runs root. The database and every ledger
+  path read from it must resolve inside that run. Anything else is "run not found".
+- **Integrity is checked live, not recalled.** Each summary request re-verifies every
+  ledger against the head the analysis saw and the head anchored in the `.eval` log. The
+  result is one of:
+  - `verified`
+  - `unanchored`: no `.eval` anchor
+  - `stale`: the ledger changed after analysis
+  - `invalid`
+
+  The UI then says what its views still cover. The run list keeps the verdict stored at
+  analysis time; re-hashing every ledger to draw a dropdown is not worth it. The
+  threat model lists this as a limit.
+- **Secrets stay on the host.** `scenario.json` holds the planted canaries and private
+  files; the API returns only an allowlist of its fields (`ScenarioInfo`). A test serves
+  every endpoint and every record of a real collusion run and finds neither.
+- **Browsers are untrusted clients.**
+  - CORS admits only the local dev origins, for GET, without credentials.
+  - A `Host` allowlist stops DNS rebinding, which a loopback bind and CORS alone do not:
+    the page's own domain resolves to 127.0.0.1, so the browser treats its requests as
+    same-origin.
+  - A CSP and `X-Frame-Options` stop framing.
+  - The server binds to loopback by default and warns when told otherwise.
+  - In production the built UI is served from the same origin. In development, Vite
+    proxies `/api`.
+
+**Decision: one contract, typed end to end.** `api/schemas.py` (frozen, `extra="forbid"`)
+defines the OpenAPI document, and two checks keep everything in step:
+- `make api-schema` commits the document as `ui/src/api/openapi.json`, and a Python test
+  fails if it drifts from the app.
+- `openapi-typescript` generates readonly `schema.d.ts` from it, and `npm run typecheck`
+  fails (`--check`) if that file is stale.
+
+The client derives each response type from `paths`, so a backend change the UI does not
+follow cannot typecheck. TypeScript is pinned to 5.9 rather than the newly released 7,
+because `openapi-typescript` declares a peer of 5.x.
+
+**Decision: visual encoding.** Colours were chosen with a palette validator, not by eye,
+checking every pair because any two categories can sit side by side in a lane:
+- **Two category hues.** Only two hues can sit beside the reserved status colours: blue
+  for messages and aqua for file writes.
+- **Neutral grey for tool calls,** the bulk of activity.
+- **Status colours for the categories that are bad states.** Policy block is serious;
+  fault and breaker are critical. Status colours always come with an icon and a label.
+
+Every timeline marker also carries a glyph and a shape, and there is a legend, so colour
+is never the only cue. In dark mode, aqua against serious measures ΔE 6.0 under simulated
+colour blindness; the 6–8 band is acceptable only with secondary encoding, which this
+design supplies. Every chart has a table twin, and dark mode uses its own validated steps.
+
+Lanes are the agents that acted. The x axis is ledger order, one column per event, not
+wall time: events cluster in milliseconds, and the ledger order is what provenance refers
+to.
+
+**Found while building it:**
+- **Moving UI directory:** `serve` passed a relative `ui/dist` to the static-file server,
+  which resolved it per request against the current working directory. It is now
+  resolved once, at startup.
+- **DNS rebinding:** this gap was found while writing the threat-model rows, and closed
+  with the `Host` allowlist.
+- **Stale views:** a ledger tampered with after analysis was correctly shown as invalid,
+  but the timeline beneath still showed the old analysis without saying so. The banner
+  now states what the views reflect.

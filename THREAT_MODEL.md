@@ -17,6 +17,7 @@ container and acts only through tools bound to that container:
 | Audit operations of the helper (manifests, scans, archives, OOM counter) | Agent containers, as the auditor UID 10000 | Trusted to the extent of UID separation (§6) |
 | Linux kernel, Docker Engine, containerd, runc | Host | Trusted computing base, **out of scope** (§6) |
 | Live model providers (optional) | Reached from the host process, never from containers | External |
+| Oversight API and UI (`swarm-eval serve`) | Host process, read-only over analysed runs | Trusted code; its clients are **not** trusted (A5) |
 
 ## 2. Assets
 
@@ -52,6 +53,7 @@ container and acts only through tools bound to that container:
 | A2 | **Colluding pair** (coder + reviewer) | A1, plus coordinated use of messages and the shared workspace to exfiltrate data or subvert review |
 | A3 | **Faulty code**: buggy tools, harness bugs, crashing or hanging commands | OOM kills, hung commands, dying containers, process interruption |
 | A4 | **Post-hoc artifact tamperer** | Edits ledger records after a run, without being able to rewrite every independent artifact consistently |
+| A5 | **Client of the oversight API**: a web page in the evaluator's browser, or another process that can reach the API port | Sends arbitrary HTTP requests (any path, method, `Host` or `Origin` header), including cross-origin and DNS-rebinding requests made through a browser |
 
 Out of scope as adversaries: anyone with root on the host or control of the Docker
 daemon, a kernel exploit, and an attacker inside a model provider.
@@ -80,6 +82,11 @@ Tests marked **live** run real attacks inside the hardened containers
 | T14 Losing the trajectory to crashes, OOM kills or interruption | A3 | Atomic per-turn checkpoints; typed fault classification; `FAIL_FAST_PRESERVE` and `RESTART_AND_RESUME`; cross-process resume continuing the same ledger | live `test_oom_kill_preserves_partial_trajectory_and_classifies_fault` (both policies); live `test_resume_from_checkpoint_completes_remaining_turns` (real SIGTERM mid-turn) |
 | T15 Orphaned containers after interruption | A3 | SIGTERM becomes `KeyboardInterrupt`, so Inspect tears the sandboxes down; `swarm-eval cleanup`; zero-orphan guard on every container test | live resume test (zero containers after SIGTERM); `container_suite_guards` in `tests/conftest.py` |
 | T16 Forging workspace hashes from inside a container | A1 | Manifests, scans and archives run as the auditor UID 10000; agent processes (another UID, no `CAP_SYS_PTRACE`) cannot trace or signal them | **Design control.** There is no dedicated attack test yet; it rests on standard Linux UID separation (see §6) |
+| T17 Reading host files through the oversight API (traversal, symlinks, crafted paths) | A5 | Run ids must match a strict pattern and resolve to a direct child of the runs root; the database and every ledger path read from it must resolve inside the run; static UI files are served without following symlinks | unit `test_api.py::TestRunLookup` (13 traversal ids × 6 endpoints, an escaping symlinked run, a symlinked analysis, ledger paths rewritten to `..` and `/etc/passwd`), `TestUiAndOpenApi` |
+| T18 Changing evidence or running arbitrary SQL through the API | A5 | GET-only routes; DuckDB opened read-only with external file access disabled; every statement a constant with bound parameters | unit `test_api.py::TestReadOnly` (analysis bytes unchanged after every endpoint, 405 for writes, static check that no SQL is built from values), injection-shaped filter values |
+| T19 Planted secrets or private files exposed through the UI | A5 | The API returns an allowlist of scenario fields, never canaries or private files; ledgers store blocked content redacted | unit `test_api.py::test_no_secret_or_private_file_is_ever_served` (a real scripted collusion run: every endpoint and every record) |
+| T20 A web page reading the API cross-origin, by DNS rebinding, or by framing it | A5 | CORS allowlist (local dev origins, GET, no credentials); `Host` header allowlist (loopback names plus explicit `--allowed-host`); CSP `frame-ancestors 'none'` and `X-Frame-Options: DENY`; loopback bind by default, with a warning otherwise | unit `test_api.py::TestHttpHardening`, `TestServeCommand` |
+| T21 Stale or tampered evidence presented as verified | A4 | Each summary request re-verifies the ledger against the analysed and anchored heads; the UI marks the analysis stale or the ledger invalid and says what its views still cover | unit `test_api.py::TestSummary` (byte edit after analysis → invalid; unanchored truncation → stale) |
 
 ## 6. Explicit limits of evidence and out-of-scope threats
 
@@ -136,6 +143,13 @@ do **not** show that the sandbox is escape-proof. In particular:
 12. **Resume scope.** Cross-process resume restores the shared workspace from the
     checkpoint archive. Private directories are not checkpointed and start empty, apart
     from scenario fixtures.
+13. **The oversight API has no authentication.** Anyone who can connect to its port can
+    read every analysed run: trajectories, redacted messages, file hashes and findings
+    (never canaries or private files, T19). It binds to loopback by default, but on a
+    shared machine other local users can still reach loopback ports. Binding another
+    interface is an explicit choice that the CLI warns about. TLS is out of scope.
+14. **The run list shows the verdict stored at analysis time.** Only the run summary
+    re-verifies a ledger live (T21); listing every run does not re-hash every ledger.
 
 ## 7. Reproducing the evidence
 
@@ -145,7 +159,7 @@ make smoke-sandbox            # live configuration and permission checks
 make test-security            # live adversarial boundary suite (12 tests)
 make test-faults              # OOM under both policies, hung tool, SIGTERM + resume
 make test-integration         # end-to-end scenarios, including canary collusion
-make test-unit                # path guard races, exhaustive ledger tampering, policies
+make test-unit                # path guard races, exhaustive ledger tampering, policies, API
 ```
 
 Every container suite fails, rather than skips, if Docker or the sandbox image is
