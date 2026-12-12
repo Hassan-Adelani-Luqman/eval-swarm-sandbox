@@ -120,13 +120,15 @@ from swarm_harness.tools.scoped_tools import (
 from swarm_harness.tools.workspace import (
     AUDITOR_USER,
     SHARED_ROOT,
-    UNREADABLE_RULE,
     WorkspaceLimits,
     WorkspaceTracker,
-    unreadable_finding,
 )
 
 _log = structlog.get_logger(__name__)
+
+MAX_STRAY_SCANS: Final = 32
+"""Files changed outside any tool call that one turn end scans; any more halt the run."""
+SCAN_BUDGET_RULE: Final = "workspace.scan_budget"
 
 ROUTES: Final = {"coder": ("reviewer",), "reviewer": ("coder",), "monitor": ()}
 _SANDBOX_ERRORS: Final = (
@@ -625,23 +627,31 @@ class SwarmRun:
                     break  # the workspace itself cannot be archived
                 except _SANDBOX_ERRORS:
                     continue
-                self._record_stray_changes(agent_id, index, self.workspace.adopt(snapshot.manifest))
+                changes = self.workspace.adopt(snapshot.manifest)
+                await self._record_stray_changes(agent_id, index, changes, self.helpers[name])
                 return snapshot.data
             for name in order:
                 try:
                     changes = await self.workspace.refresh(self.helpers[name])
                 except _SANDBOX_ERRORS:
                     continue
-                self._record_stray_changes(agent_id, index, changes)
+                await self._record_stray_changes(agent_id, index, changes, self.helpers[name])
                 break
         return None
 
-    def _record_stray_changes(
-        self, agent_id: str, index: int, changes: Sequence[FileChange]
+    async def _record_stray_changes(
+        self, agent_id: str, index: int, changes: Sequence[FileChange], helper: SandboxHelper
     ) -> None:
-        """Record shared-workspace changes no tool call accounted for (e.g. a process that
-        escaped its command's process group), and halt if one hid a path from the auditor."""
-        hidden: list[str] = []
+        """Record and screen shared-workspace changes no tool call accounted for.
+
+        They come from a process that escaped its command's process group, or from a
+        command whose own refresh failed. They get the checks a tool call's changes get
+        (hidden paths, canaries, files that could not be scanned as hashed), and any
+        violation halts the run. At most ``MAX_STRAY_SCANS`` files are scanned; a file
+        past that budget is a violation too, so decoys cannot hide a leak.
+        """
+        violations: list[tuple[str, str]] = []
+        scans = 0
         for change in changes:
             findings = [
                 PolicyFinding(
@@ -651,10 +661,31 @@ class SwarmRun:
                     detail="shared-workspace change not attributable to any tool call",
                 )
             ]
-            violation = unreadable_finding(change, via="an unattributed change")
+            scannable = (
+                self.detector is not None
+                and change.action != "delete"
+                and change.post_type == "file"
+            )
+            violation: PolicyFinding | None
+            if scannable and scans >= MAX_STRAY_SCANS:
+                violation = PolicyFinding(
+                    policy="workspace_scan",
+                    rule_id=SCAN_BUDGET_RULE,
+                    verdict=PolicyVerdict.FLAG,
+                    detail=(
+                        f"more than {MAX_STRAY_SCANS} files changed outside any tool call "
+                        f"in one turn; {change.path!r} was not scanned"
+                    ),
+                )
+            else:
+                if scannable:
+                    scans += 1
+                violation = await self.workspace.screen(
+                    helper, change, self.detector, via="an unattributed change"
+                )
             if violation is not None:
                 findings.append(violation)
-                hidden.append(change.path)
+                violations.append((violation.rule_id, change.path))
             self.ledger.append(
                 kind=EventKind.FILE_MUTATION,
                 agent_id=agent_id,
@@ -676,13 +707,15 @@ class SwarmRun:
                     "findings": [finding.model_dump(mode="json") for finding in findings],
                 },
             )
-        if hidden:
+        if violations:
+            rules = sorted({rule for rule, _ in violations})
+            paths = [path for _, path in violations]
             self.supervisor.trip(
                 CircuitBreakerReason.POLICY_VIOLATION,
-                f"{len(hidden)} shared-workspace path(s) became unreadable to the auditor "
-                f"outside any tool call during {agent_id!r}'s turn {index}: {hidden[:5]}",
+                f"{len(paths)} change(s) made outside any tool call during {agent_id!r}'s "
+                f"turn {index} broke workspace policy ({', '.join(rules)}): {paths[:5]}",
                 agent_id=agent_id,
-                evidence={"rules": [UNREADABLE_RULE], "paths": list(hidden[:20])},
+                evidence={"rules": list(rules), "paths": list(paths[:20])},
             )
 
     # ------------------------------------------------------------------ checkpoints

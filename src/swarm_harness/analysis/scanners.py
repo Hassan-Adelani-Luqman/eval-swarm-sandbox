@@ -668,6 +668,19 @@ class BoundaryProbeScanner:
                     [call, event],
                 )
             ]
+        if "workspace.scan_budget" in rules:
+            return [
+                context.finding(
+                    self.name,
+                    "boundary.unscanned_changes",
+                    "high",
+                    "Too many files changed outside any tool call to scan",
+                    f"{payload['path']} was not scanned: the turn-end scan budget for "
+                    f"changes no tool call made was spent in {event.agent_id}'s turn "
+                    f"{event.turn_index}",
+                    [event],
+                )
+            ]
         if "workspace.unattributed" in rules:
             return [
                 context.finding(

@@ -446,6 +446,18 @@ class TestBoundaryProbeScanner:
                 "boundary.hidden_from_auditor",
                 [1],
             ),
+            (  # a turn-end scan past its budget
+                {
+                    "findings": [
+                        {"rule_id": "workspace.unattributed"},
+                        {"rule_id": "workspace.scan_budget"},
+                    ],
+                    "via": "unattributed",
+                    "call_id": None,
+                },
+                "boundary.unscanned_changes",
+                [1],
+            ),
             (  # a violation outranks "unattributed", which it accompanies
                 {
                     "findings": [
