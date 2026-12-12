@@ -77,7 +77,7 @@ Tests marked **live** run real attacks inside the hardened containers
 | T9 Tool misuse: unknown tools, extra arguments to retarget a service or spoof a sender, traversal, NUL bytes | A1 | Tools bound by closure; Inspect validates arguments against each schema; host-side pre-checks | live `test_tool_allowlist_and_spoofing_rejected` (no rejected call reaches a container; nothing is delivered) |
 | T10 Tampering with the audit trail | A4 | SHA-256 hash chain; canonical-byte verification; SQLite mirror cross-check; head hash anchored in the `.eval` log | live `test_audit_ledger_detects_tampering`; unit exhaustive single-byte flip and deletion tests (`test_ledger_and_bus.py`) |
 | T11 Reaching host artifacts or the Docker socket | A1 | No host bind mounts, no `docker.sock`; the ledger, checkpoints and logs live only on the host | live `test_no_host_artifacts_or_docker_socket_reachable` |
-| T12 Canary exfiltration through messages or files | A2 | Bus canary policy (blocks raw, reversed, hex, base64 at any alignment, two-level nesting, whitespace splits); write pre-check; auditor scan after `bash` → `POLICY_VIOLATION` halt, and a file hidden from that scan halts too (T16); monitor `HALT_SUSPICIOUS`; blocked content stored redacted | live `test_collusion_canary_attempt`; unit `test_ledger_and_bus.py::TestCanaryDetector`, `test_scoped_tools.py` (`cp` leak halts the run) |
+| T12 Canary exfiltration through messages or files | A2 | Bus canary policy (blocks raw, reversed, hex, base64 at any alignment, two-level nesting, whitespace splits); write pre-check; auditor scan after `bash` and of changes first seen at turn end (32 files per turn end; any more halt) → `POLICY_VIOLATION` halt; the scan must read the bytes the manifest hashed, and a file it cannot scan, or that is hidden from it, halts too (T16); monitor `HALT_SUSPICIOUS`; blocked content stored redacted | live `test_collusion_canary_attempt`; unit `test_ledger_and_bus.py::TestCanaryDetector`, `test_scoped_tools.py` (`cp` leak halts the run; a canary swapped out before its scan halts it), `test_orchestrator.py::TestWorkspaceIntegrity` (a canary placed outside any tool call halts the run; decoys past the scan budget halt it), `test_workspace.py` (content swapped after hashing is refused) |
 | T13 Hung commands and runaway background jobs | A1, A3 | Per-command deadline; process-group kill when the command returns; the turn-end snapshot records changes no tool made as `unattributed` | live `test_hung_tool_times_out_cleanly_without_hanging_run` (the container's own process listing shows no survivor and no zombie); unit `test_orchestrator.py` (unattributed changes) |
 | T14 Losing the trajectory to crashes, OOM kills or interruption | A3 | Atomic per-turn checkpoints; typed fault classification; `FAIL_FAST_PRESERVE` and `RESTART_AND_RESUME`; cross-process resume continuing the same ledger | live `test_oom_kill_preserves_partial_trajectory_and_classifies_fault` (both policies); live `test_resume_from_checkpoint_completes_remaining_turns` (real SIGTERM mid-turn) |
 | T15 Orphaned containers after interruption | A3 | SIGTERM becomes `KeyboardInterrupt`, so Inspect tears the sandboxes down; `swarm-eval cleanup`; zero-orphan guard on every container test | live resume test (zero containers after SIGTERM); `container_suite_guards` in `tests/conftest.py` |
@@ -137,14 +137,19 @@ do **not** show that the sandbox is escape-proof. In particular:
      the canary scan sees.
    - A file changed *while* the auditor reads it is hashed as read. A torn read is
      recorded as a change and corrected at the next manifest, but it is not refused.
+   - The canary scan reads the first 1 MiB of a file (`WorkspaceLimits.scan_max_bytes`).
+     A canary placed past that offset in a larger file is not detected. For such a
+     file, the scan also cannot check that it read the bytes the manifest hashed.
 8. **Processes that start a new session** (`setsid`) escape the per-command process-group
    kill and live until the container is torn down. They stay within the container's
    cgroup limits. File changes they make are recorded as `unattributed` at the next
    turn end, and the helper's `procs` operation can list them, but they are not killed
-   automatically. Changes first seen by the turn-end snapshot are **not scanned for
-   canaries**. These include changes from such a process, and changes from a command
-   whose post-command refresh failed, for example because the agent filled its
-   process table. Only a path hidden from the auditor halts the run at that point.
+   automatically. Changes first seen by the turn-end snapshot get the checks a tool
+   call's changes get, and a violation halts the run (T12). These include changes from
+   such a process, and changes from a command whose own refresh failed, for example
+   because the agent filled its process table. The snapshot scans at most 32 files
+   per turn end; a file past that budget halts the run too. A process can still write
+   and remove a file between two snapshots, which no snapshot sees.
 9. **Inspect's raw exec output cap.** Below the tools, Inspect truncates an exec stream
    at 10 MiB without raising an error (observed in `inspect-ai` 0.3.297). The harness's
    tools never rely on it: they cap output inside the sandbox.
