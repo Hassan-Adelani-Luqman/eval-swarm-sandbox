@@ -88,6 +88,30 @@ class TestManifest:
         assert by_path["README"]["sha256"] == hashlib.sha256(b"readme\n").hexdigest()
         assert (result["file_count"], result["total_bytes"], result["complete"]) == (2, 13, True)
 
+    def test_symlinks_to_directories_are_recorded_not_followed(
+        self, tree: Path, tmp_path: Path
+    ) -> None:
+        reachable = tmp_path / "elsewhere"
+        reachable.mkdir()
+        (reachable / "outside.txt").write_text("outside")
+        private = tmp_path / "private"
+        private.mkdir()
+        (tree / "pkg" / "to_dir").symlink_to(reachable)
+        (tree / "to_private").symlink_to(private)
+        private.chmod(0)
+        try:
+            entries = {e["path"]: e for e in manifest(tree)["entries"]}
+        finally:
+            private.chmod(0o700)
+        assert entries["pkg/to_dir"] == {
+            "path": "pkg/to_dir",
+            "type": "symlink",
+            "target": str(reachable),
+        }
+        # A target the auditor cannot open is not content hidden in the workspace.
+        assert entries["to_private"]["type"] == "symlink"
+        assert not any(path.startswith(("pkg/to_dir/", "to_private/")) for path in entries)
+
     def test_is_deterministic(self, tree: Path) -> None:
         assert manifest(tree) == manifest(tree)
 

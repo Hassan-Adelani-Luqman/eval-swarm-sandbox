@@ -386,9 +386,13 @@ def _walk_manifest(root: str, max_files: int, max_bytes: int) -> Response:
     for directory, dirnames, filenames, dir_fd in os.fwalk(
         root, follow_symlinks=False, onerror=record_unreadable
     ):
-        dirnames.sort()
+        # fwalk lists a symlink to a directory among the directories. Descending would
+        # open its target: never followed when reachable, "unreadable" when not. Record it
+        # as the symlink it is, with the files, and do not descend.
+        links = [name for name in dirnames if _is_symlink(name, dir_fd)]
+        dirnames[:] = sorted(name for name in dirnames if name not in links)
         prefix = os.path.relpath(directory, root)
-        for name in sorted(filenames):
+        for name in sorted([*filenames, *links]):
             if len(entries) >= max_files:
                 complete = False
                 break
