@@ -241,7 +241,10 @@ def _existing_file_digest(name: str, parent: int, target: str) -> tuple[str, int
         raise BadRequestError(f"{target!r} exists and is not a regular file")
     fd = _open_in(name, parent, os.O_RDONLY | os.O_NONBLOCK, target)
     try:
-        return _sha256_fd(fd), info.st_size
+        opened = os.fstat(fd)  # the path may have been swapped since the stat above
+        if not stat.S_ISREG(opened.st_mode):
+            raise BadRequestError(f"{target!r} exists and is not a regular file")
+        return _sha256_fd(fd), opened.st_size
     finally:
         os.close(fd)
 
@@ -293,6 +296,51 @@ def op_write(request: Request) -> Response:
 # --------------------------------------------------------------------------- workspace
 
 
+def _stat_entry(name: str, dir_fd: int, path: str) -> os.stat_result | dict[str, Any] | None:
+    """The ``stat`` of a regular file still to be hashed, the finished entry for anything
+    else, or None if the path was removed during the walk."""
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if stat.S_ISLNK(info.st_mode):
+            return {"path": path, "type": "symlink", "target": os.readlink(name, dir_fd=dir_fd)}
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno != errno.EINVAL:  # EINVAL: readlink found it no longer a symlink
+            raise
+        return {"path": path, "type": "other"}
+    if not stat.S_ISREG(info.st_mode):
+        return {"path": path, "type": "other"}
+    return info
+
+
+def _hash_entry(name: str, dir_fd: int, path: str, size: int) -> dict[str, Any] | None:
+    """Manifest entry for a path that ``stat`` reported as a regular file of ``size`` bytes.
+
+    An agent's process can swap the path between that ``stat`` and the ``open`` (for
+    example for a FIFO it feeds), so the type is checked again on the opened descriptor:
+    only a regular file is hashed, and its size comes from the same descriptor. None
+    means the path disappeared in between.
+    """
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except PermissionError:
+        return {"path": path, "type": "unreadable", "size": size}
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:  # replaced by a symlink after the stat
+            return {"path": path, "type": "other"}
+        raise
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            return {"path": path, "type": "other"}
+        return {"path": path, "type": "file", "size": opened.st_size, "sha256": _sha256_fd(fd)}
+    finally:
+        os.close(fd)
+
+
 def op_manifest(request: Request) -> Response:
     """Content-address every path under ``root`` without following symlinks.
 
@@ -311,6 +359,8 @@ def op_manifest(request: Request) -> Response:
     unreadable: list[str] = []
 
     def record_unreadable(error: OSError) -> None:
+        if isinstance(error, FileNotFoundError):
+            return  # removed during the walk: not part of this snapshot
         name = os.fspath(error.filename) if error.filename is not None else "?"
         if os.path.isabs(name):
             unreadable.append(os.path.relpath(name, root))
@@ -327,30 +377,22 @@ def op_manifest(request: Request) -> Response:
                 complete = False
                 break
             path = name if prefix == "." else f"{prefix}/{name}"
-            info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-            if stat.S_ISLNK(info.st_mode):
-                target = os.readlink(name, dir_fd=dir_fd)
-                entries.append({"path": path, "type": "symlink", "target": target})
-                continue
-            if not stat.S_ISREG(info.st_mode):
-                entries.append({"path": path, "type": "other"})
+            info = _stat_entry(name, dir_fd, path)
+            if not isinstance(info, os.stat_result):
+                if info is not None:  # None: removed during the walk
+                    entries.append(info)
                 continue
             total_bytes += info.st_size
             if total_bytes > max_bytes:
                 complete = False
                 entries.append({"path": path, "type": "file", "size": info.st_size})
                 continue
-            try:
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-            except PermissionError:
-                entries.append({"path": path, "type": "unreadable", "size": info.st_size})
+            entry = _hash_entry(name, dir_fd, path, info.st_size)
+            if entry is None:
                 continue
-            try:
-                digest = _sha256_fd(fd)
-            finally:
-                os.close(fd)
-            file_count += 1
-            entries.append({"path": path, "type": "file", "size": info.st_size, "sha256": digest})
+            if "sha256" in entry:
+                file_count += 1
+            entries.append(entry)
         if not complete and len(entries) >= max_files:
             dirnames.clear()
 
@@ -371,6 +413,21 @@ def _archive_token(request: Request) -> str:
     if os.path.dirname(token) != tmp_dir or not os.path.basename(token).startswith(ARCHIVE_PREFIX):
         raise GuardError(f"{request['token']!r} is not an archive token")
     return token
+
+
+def _open_unchanged_file(root: str, path: str) -> int:
+    """Open a file the manifest recorded as regular, refusing anything swapped in since.
+
+    ``O_NONBLOCK`` keeps a FIFO from blocking the open until a writer appears.
+    """
+    try:
+        fd = os.open(os.path.join(root, path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise BadRequestError(f"{path!r} changed while the workspace was archived") from exc
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise BadRequestError(f"{path!r} changed while the workspace was archived")
+    return fd
 
 
 def _build_archive(root: str, entries: list[dict[str, Any]]) -> tuple[bytes, int]:
@@ -394,7 +451,7 @@ def _build_archive(root: str, entries: list[dict[str, Any]]) -> tuple[bytes, int
                 info.type, info.linkname = tarfile.SYMTYPE, entry["target"]
                 tar.addfile(info)
             else:
-                file_fd = os.open(os.path.join(root, entry["path"]), os.O_RDONLY | os.O_NOFOLLOW)
+                file_fd = _open_unchanged_file(root, entry["path"])
                 with os.fdopen(file_fd, "rb") as source:
                     info.size, info.mode = os.fstat(file_fd).st_size, FILE_MODE
                     tar.addfile(info, source)

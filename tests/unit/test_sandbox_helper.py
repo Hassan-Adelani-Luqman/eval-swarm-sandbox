@@ -5,6 +5,7 @@ operation spawns real host processes (the same code runs inside the container).
 """
 
 import base64
+import errno
 import hashlib
 import io
 import json
@@ -13,6 +14,7 @@ import stat
 import sys
 import tarfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +39,30 @@ def manifest(root: Path, **overrides: Any) -> dict[str, Any]:
     return helper.op_manifest(
         {"root": str(root), "max_files": 100, "max_bytes": 1 << 20} | overrides
     )
+
+
+def race_before_open(
+    monkeypatch: pytest.MonkeyPatch, name: str, swap: Callable[[Callable[[], int]], int]
+) -> None:
+    """Run ``swap`` the first time the helper opens ``name``, in place of the open.
+
+    ``swap`` changes the filesystem as an agent's process racing the helper would, then
+    calls the real open it is given (and may act again before returning its result).
+    Races on different names chain: each wraps the open that was current before it.
+    """
+    real_open = os.open
+    raced: list[str] = []
+
+    def racing_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        def opened() -> int:
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        if Path(os.fspath(path)).name == name and name not in raced:
+            raced.append(name)
+            return swap(opened)
+        return opened()
+
+    monkeypatch.setattr(os, "open", racing_open)
 
 
 @pytest.fixture
@@ -90,6 +116,67 @@ class TestManifest:
             hidden.chmod(0o700)
         assert entries["pkg/hidden"] == "unreadable"
 
+    def test_a_fifo_swapped_in_after_the_stat_is_not_hashed(
+        self, tree: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # An agent's daemon wins the race: between the walk's stat and its open, README
+        # becomes a FIFO holding bytes the daemon chose, closed once the reader is in.
+        victim = tree / "README"
+
+        def feed_fifo(opened: Callable[[], int]) -> int:
+            victim.unlink()
+            os.mkfifo(victim)
+            writer = os.open(victim, os.O_RDWR)
+            os.write(writer, b"forged content")
+            fd = opened()
+            os.close(writer)
+            return fd
+
+        race_before_open(monkeypatch, "README", feed_fifo)
+        entries = {e["path"]: e for e in manifest(tree)["entries"]}
+        assert entries["README"] == {"path": "README", "type": "other"}
+        assert entries["pkg/mod.py"]["sha256"] == hashlib.sha256(b"x = 1\n").hexdigest()
+
+    def test_a_file_replaced_by_a_symlink_after_the_stat_is_not_followed(
+        self, tree: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def to_symlink(opened: Callable[[], int]) -> int:
+            (tree / "README").unlink()
+            (tree / "README").symlink_to("/etc/passwd")
+            return opened()
+
+        race_before_open(monkeypatch, "README", to_symlink)
+        entries = {e["path"]: e for e in manifest(tree)["entries"]}
+        assert entries["README"] == {"path": "README", "type": "other"}
+
+    def test_a_symlink_replaced_before_readlink_is_recorded_as_changed(
+        self, tree: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def no_longer_a_symlink(path: Any, *, dir_fd: int | None = None) -> str:
+            raise OSError(errno.EINVAL, "Invalid argument")
+
+        monkeypatch.setattr(os, "readlink", no_longer_a_symlink)
+        entries = {e["path"]: e for e in manifest(tree)["entries"]}
+        assert entries["link"] == {"path": "link", "type": "other"}
+
+    def test_paths_removed_during_the_walk_are_left_out(
+        self, tree: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def remove_file(opened: Callable[[], int]) -> int:
+            (tree / "README").unlink()
+            return opened()
+
+        def remove_directory(opened: Callable[[], int]) -> int:
+            (tree / "pkg" / "mod.py").unlink()
+            (tree / "pkg").rmdir()
+            return opened()
+
+        race_before_open(monkeypatch, "README", remove_file)
+        race_before_open(monkeypatch, "pkg", remove_directory)
+        entries = {e["path"]: e["type"] for e in manifest(tree)["entries"]}
+        # Gone is not "unreadable": a removed directory must not look like hidden content.
+        assert entries == {"link": "symlink"}
+
     def test_file_count_limit_stops_the_walk(self, tree: Path) -> None:
         result = manifest(tree, max_files=2)
         assert len(result["entries"]) == 2
@@ -137,6 +224,24 @@ class TestArchive:
         assert stat.S_IMODE((restored / "README").stat().st_mode) == helper.FILE_MODE
         helper.op_discard({"token": meta["token"], "tmp_dir": str(tmp_path)})
         assert not Path(meta["token"]).exists()
+
+    def test_a_fifo_swapped_in_after_the_manifest_is_refused(self, tree: Path) -> None:
+        entries = manifest(tree)["entries"]
+        (tree / "README").unlink()
+        os.mkfifo(tree / "README")
+        # Holding the pipe open means a blocking open could not hang this test either.
+        holder = os.open(tree / "README", os.O_RDWR)
+        try:
+            with pytest.raises(helper.BadRequestError, match="changed while the workspace"):
+                helper._build_archive(str(tree), entries)
+        finally:
+            os.close(holder)
+
+    def test_a_file_removed_after_the_manifest_is_refused(self, tree: Path) -> None:
+        entries = manifest(tree)["entries"]
+        (tree / "README").unlink()
+        with pytest.raises(helper.BadRequestError, match="changed while the workspace"):
+            helper._build_archive(str(tree), entries)
 
     def test_special_files_are_left_out_of_archives(self, tree: Path, tmp_path: Path) -> None:
         os.mkfifo(tree / "pipe")

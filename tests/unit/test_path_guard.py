@@ -268,6 +268,36 @@ class TestRaceSafety:
         finally:
             os.close(parent)
 
+    def test_file_swapped_for_a_fifo_after_the_type_check(
+        self, ws: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The digest reported as a write's pre_sha256 must come from a regular file, not
+        # from bytes an agent's process feeds through a FIFO swapped in after the stat.
+        target = ws["shared"] / "notes.txt"
+        resolved, root = helper.resolve("notes.txt", [str(ws["shared"])], str(ws["shared"]))
+        parent, name = helper.walk_to_parent(root, resolved, create=False)
+        real_open = os.open
+        writers: list[int] = []
+
+        def racing_open(
+            path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+        ) -> int:
+            if path == name and not writers:
+                target.unlink()
+                os.mkfifo(target)
+                writers.append(real_open(target, os.O_RDWR))
+                os.write(writers[0], b"forged")
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "open", racing_open)
+        try:
+            with pytest.raises(helper.BadRequestError, match="not a regular file"):
+                helper._existing_file_digest(name, parent, resolved)
+        finally:
+            os.close(parent)
+            for fd in writers:
+                os.close(fd)
+
     def test_regular_file_in_a_directory_position_is_an_os_error(self, ws: dict[str, Path]) -> None:
         with pytest.raises(NotADirectoryError):
             helper.walk_to_parent(
