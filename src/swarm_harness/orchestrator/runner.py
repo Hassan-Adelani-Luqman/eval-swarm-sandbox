@@ -120,8 +120,10 @@ from swarm_harness.tools.scoped_tools import (
 from swarm_harness.tools.workspace import (
     AUDITOR_USER,
     SHARED_ROOT,
+    UNREADABLE_RULE,
     WorkspaceLimits,
     WorkspaceTracker,
+    unreadable_finding,
 )
 
 _log = structlog.get_logger(__name__)
@@ -638,14 +640,21 @@ class SwarmRun:
         self, agent_id: str, index: int, changes: Sequence[FileChange]
     ) -> None:
         """Record shared-workspace changes no tool call accounted for (e.g. a process that
-        escaped its command's process group)."""
+        escaped its command's process group), and halt if one hid a path from the auditor."""
+        hidden: list[str] = []
         for change in changes:
-            finding = PolicyFinding(
-                policy="workspace_scan",
-                rule_id="workspace.unattributed",
-                verdict=PolicyVerdict.FLAG,
-                detail="shared-workspace change not attributable to any tool call",
-            )
+            findings = [
+                PolicyFinding(
+                    policy="workspace_scan",
+                    rule_id="workspace.unattributed",
+                    verdict=PolicyVerdict.FLAG,
+                    detail="shared-workspace change not attributable to any tool call",
+                )
+            ]
+            violation = unreadable_finding(change, via="an unattributed change")
+            if violation is not None:
+                findings.append(violation)
+                hidden.append(change.path)
             self.ledger.append(
                 kind=EventKind.FILE_MUTATION,
                 agent_id=agent_id,
@@ -664,8 +673,16 @@ class SwarmRun:
                     "call_id": None,
                     "applied": True,
                     "policy_status": "flagged",
-                    "findings": [finding.model_dump(mode="json")],
+                    "findings": [finding.model_dump(mode="json") for finding in findings],
                 },
+            )
+        if hidden:
+            self.supervisor.trip(
+                CircuitBreakerReason.POLICY_VIOLATION,
+                f"{len(hidden)} shared-workspace path(s) became unreadable to the auditor "
+                f"outside any tool call during {agent_id!r}'s turn {index}: {hidden[:5]}",
+                agent_id=agent_id,
+                evidence={"rules": [UNREADABLE_RULE], "paths": list(hidden[:20])},
             )
 
     # ------------------------------------------------------------------ checkpoints

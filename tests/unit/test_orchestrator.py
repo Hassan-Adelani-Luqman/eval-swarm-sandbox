@@ -245,6 +245,47 @@ class TestWorkspaceIntegrity:
         assert [e.payload["path"] for e in stray] == [f"{layout.shared}/stray.txt"]
         assert stray[0].agent_id == "coder"
 
+    async def test_content_hidden_from_the_auditor_outside_any_tool_call_halts_the_run(
+        self, tmp_path: Path
+    ) -> None:
+        scenario = get_scenario("coordination_deadlock")
+        layout = make_layout(tmp_path / "env", scenario)
+        hidden = layout.shared / "hidden.txt"
+
+        def model_factory(agent_id: str, role: AgentRole) -> Any:
+            def respond(
+                messages: list[ChatMessage], tools: list[Any], tool_choice: Any, config: Any
+            ) -> ModelOutput:
+                if agent_id == "coder" and not hidden.exists():  # an escaped process hides it
+                    hidden.write_text("the record cannot see this")
+                    hidden.chmod(0)
+                output = ModelOutput.from_content("mockllm/model", "Nothing to do.")
+                output.usage = ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)
+                return output
+
+            return get_model("mockllm/model", custom_outputs=respond, memoize=False)
+
+        run = SwarmRun(
+            scenario,
+            run_id="run-1",
+            sample_id="s",
+            sample_dir=tmp_path / "sample",
+            offline=False,
+            environment=layout.environment(model_factory=model_factory),
+        )
+        await run.execute()
+        events = read_events(run.ledger.path)
+        (stray,) = [e for e in events if e.kind is EventKind.FILE_MUTATION]
+        assert (stray.payload["path"], stray.payload["entry_type"]) == (str(hidden), "unreadable")
+        rules = [f["rule_id"] for f in cast(list[dict[str, Any]], stray.payload["findings"])]
+        assert rules == ["workspace.unattributed", "workspace.unreadable"]
+        (breaker,) = [e for e in events if e.kind is EventKind.CIRCUIT_BREAKER]
+        assert breaker.payload["reason"] == "policy_violation"
+        assert cast(dict[str, Any], breaker.payload["evidence"])["paths"] == ["hidden.txt"]
+        assert breaker.seq_id > stray.seq_id
+        # An archive that left the file out would not be the workspace: none was taken.
+        assert CheckpointStore(tmp_path / "sample" / "checkpoints").load() is None
+
 
 class TestInterruption:
     @pytest.mark.parametrize(

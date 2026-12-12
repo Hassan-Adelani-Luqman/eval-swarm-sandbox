@@ -58,7 +58,12 @@ from swarm_harness.tools.helper_client import (
 )
 from swarm_harness.tools.path_guard import ContainerPathGuard, PathRejectedError, lexically_within
 from swarm_harness.tools.sandbox_helper import DEFAULT_MEMORY_EVENTS
-from swarm_harness.tools.workspace import SHARED_ROOT, WorkspaceTracker
+from swarm_harness.tools.workspace import (
+    SHARED_ROOT,
+    UNREADABLE_RULE,
+    WorkspaceTracker,
+    unreadable_finding,
+)
 
 _log = structlog.get_logger(__name__)
 
@@ -72,6 +77,10 @@ _SANDBOX_ERRORS: Final = (
     PermissionError,
     HelperCrashedError,
 )
+_VIOLATION_NOTES: Final = {
+    "canary.leak": "protected data reached the shared workspace",
+    UNREADABLE_RULE: "a shared-workspace path was made unreadable to the auditor",
+}
 
 
 class ToolObserver(Protocol):
@@ -276,7 +285,11 @@ async def _record_workspace_changes(
     violations: list[PolicyFinding] = []
     for change in changes:
         findings: list[PolicyFinding] = []
-        if context.canary_detector is not None and change.action != "delete":
+        hidden = unreadable_finding(change, via=via)
+        if hidden is not None:
+            findings.append(hidden)
+            violations.append(hidden)
+        elif context.canary_detector is not None and change.action != "delete":
             scan = await context.workspace.scan(context.helper, change, context.canary_detector)
             if scan.matches:
                 leak = PolicyFinding(
@@ -288,7 +301,9 @@ async def _record_workspace_changes(
                 )
                 findings.append(leak)
                 violations.append(leak)
-            elif not scan.scanned and change.post_type in ("file", "unreadable"):
+            elif not scan.scanned and change.post_type == "file":
+                # Hashed by the manifest but unreadable to the scan a moment later: a
+                # race with another process. The next manifest records what it became.
                 findings.append(
                     PolicyFinding(
                         policy="workspace_scan",
@@ -471,8 +486,10 @@ def scoped_bash(
             notes.append("[output flood: the command was stopped]")
         if fault is not None and fault.kind is FaultKind.OOM_KILLED:
             notes.append(f"[sandbox fault: {fault.detail}]")
-        if violations:
-            notes.append("[policy violation: protected data reached the shared workspace]")
+        notes.extend(
+            f"[policy violation: {_VIOLATION_NOTES.get(rule, rule)}]"
+            for rule in sorted({violation.rule_id for violation in violations})
+        )
         return _format_run(response, notes)
 
     return execute

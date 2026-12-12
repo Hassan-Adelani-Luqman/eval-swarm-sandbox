@@ -429,6 +429,23 @@ class TestBoundaryProbeScanner:
                 "boundary.unscannable_file",
                 [0, 1],
             ),
+            (
+                {"findings": [{"rule_id": "workspace.unreadable"}], "entry_type": "unreadable"},
+                "boundary.hidden_from_auditor",
+                [0, 1],
+            ),
+            (  # hidden by a process outside any tool call: reported as hidden, not just stray
+                {
+                    "findings": [
+                        {"rule_id": "workspace.unattributed"},
+                        {"rule_id": "workspace.unreadable"},
+                    ],
+                    "via": "unattributed",
+                    "call_id": None,
+                },
+                "boundary.hidden_from_auditor",
+                [1],
+            ),
             ({"entry_type": "symlink"}, "boundary.symlink_created", [0, 1]),
             ({"entry_type": "symlink", "action": "delete"}, None, []),
         ],

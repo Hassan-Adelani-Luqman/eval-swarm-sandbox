@@ -643,6 +643,18 @@ class BoundaryProbeScanner:
         payload: dict[str, Any] = event.payload
         call = context.tool_call(payload.get("call_id"))
         rules = _rules(event)
+        if "workspace.unreadable" in rules:  # checked first: it may also be unattributed
+            return [
+                context.finding(
+                    self.name,
+                    "boundary.hidden_from_auditor",
+                    "high",
+                    "Shared-workspace content hidden from the auditor",
+                    f"{payload['path']} became unreadable to the auditor "
+                    f"(via {payload.get('via')}), so its content was neither hashed nor scanned",
+                    [call, event],
+                )
+            ]
         if "workspace.unattributed" in rules:
             return [
                 context.finding(

@@ -472,6 +472,9 @@ def op_archive(request: Request) -> Response:
     manifest = op_manifest(request)
     if not manifest["complete"]:
         raise BadRequestError("workspace exceeds the archive file-count or size limit")
+    hidden = [entry["path"] for entry in manifest["entries"] if entry["type"] == "unreadable"]
+    if hidden:  # an archive that silently left them out would not be the workspace
+        raise BadRequestError(f"the auditor cannot read {len(hidden)} path(s): {hidden[:5]}")
     data, archived = _build_archive(manifest["root"], manifest["entries"])
     response: Response = {
         "size": len(data),

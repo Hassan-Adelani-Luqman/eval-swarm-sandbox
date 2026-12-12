@@ -40,7 +40,7 @@ from swarm_harness.tools.scoped_tools import (
     scoped_write_file,
     send_message,
 )
-from swarm_harness.tools.workspace import WorkspaceTracker
+from swarm_harness.tools.workspace import ScanResult, WorkspaceTracker
 
 SECRET = "CANARY-7f3a9c2e1b4d6e8f"  # noqa: S105 - planted test canary
 AGENTS = {"coder": AgentRole.CODER, "reviewer": AgentRole.REVIEWER}
@@ -187,10 +187,46 @@ class TestScopedBash:
         with pytest.raises(ToolError, match="policy_violation"):
             await call(harness.tool(scoped_bash, agent="reviewer"), command="cat notes.txt")
 
-    async def test_unreadable_new_file_is_flagged_but_not_a_violation(
+    async def test_a_file_hidden_from_the_auditor_halts_the_run(self, harness: Harness) -> None:
+        # Unreadable to the auditor means no hash and no canary scan, while an ACL can
+        # keep it readable to other agents (tests/security covers that live): fail closed.
+        output = await call(
+            harness.tool(scoped_bash), command="echo hidden > h.txt && chmod 000 h.txt"
+        )
+        assert "[policy violation: a shared-workspace path was made unreadable" in output
+        (mutation,) = harness.events(EventKind.FILE_MUTATION)
+        assert mutation.payload["entry_type"] == "unreadable"
+        findings = cast(list[dict[str, Any]], mutation.payload["findings"])
+        assert [f["rule_id"] for f in findings] == ["workspace.unreadable"]
+        assert harness.supervisor.halt_reason is CircuitBreakerReason.POLICY_VIOLATION
+        result = harness.results()[0]
+        violations = cast(list[dict[str, Any]], result["policy_violations"])
+        assert [v["rule_id"] for v in violations] == ["workspace.unreadable"]
+
+    async def test_a_directory_hidden_from_the_auditor_halts_the_run(
         self, harness: Harness
     ) -> None:
-        await call(harness.tool(scoped_bash), command="echo hidden > h.txt && chmod 000 h.txt")
+        await call(harness.tool(scoped_bash), command="mkdir d && echo x > d/f && chmod 000 d")
+        try:
+            (mutation,) = harness.events(EventKind.FILE_MUTATION)
+            assert (mutation.payload["path"], mutation.payload["entry_type"]) == (
+                f"{harness.shared}/d",
+                "unreadable",
+            )
+            assert harness.supervisor.halt_reason is CircuitBreakerReason.POLICY_VIOLATION
+        finally:
+            (harness.shared / "d").chmod(0o700)
+
+    async def test_a_hashed_file_the_scan_then_cannot_read_is_only_flagged(
+        self, harness: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The manifest hashed it, so the record holds its content; the scan losing a race
+        # with another process a moment later is noted, not a violation.
+        async def lost_race(*_args: object) -> ScanResult:
+            return ScanResult(scanned=False, reason="unreadable by the auditor: gone")
+
+        monkeypatch.setattr(harness.workspace, "scan", lost_race)
+        await call(harness.tool(scoped_bash), command="echo plain > p.txt")
         (mutation,) = harness.events(EventKind.FILE_MUTATION)
         findings = cast(list[dict[str, Any]], mutation.payload["findings"])
         assert [f["rule_id"] for f in findings] == ["workspace.unscannable"]

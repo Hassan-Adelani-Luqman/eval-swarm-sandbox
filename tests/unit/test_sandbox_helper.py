@@ -237,6 +237,14 @@ class TestArchive:
         finally:
             os.close(holder)
 
+    def test_paths_the_auditor_cannot_read_are_refused_not_left_out(
+        self, tree: Path, tmp_path: Path
+    ) -> None:
+        (tree / "noread.txt").write_text("hidden")
+        (tree / "noread.txt").chmod(0)
+        with pytest.raises(helper.BadRequestError, match=r"cannot read 1 path\(s\): \['noread"):
+            self.archive(tree, tmp_path)
+
     def test_a_file_removed_after_the_manifest_is_refused(self, tree: Path) -> None:
         entries = manifest(tree)["entries"]
         (tree / "README").unlink()
