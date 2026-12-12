@@ -98,7 +98,8 @@ flowchart LR
 
 The `default` service is the harness's own: the scorer re-runs the scenario's tests there
 instead of taking the reviewer's word. Audit operations in agent containers run as its UID
-10000, which agent processes can neither trace nor signal (ADR-007).
+10000, which agent processes can neither trace nor signal (ADR-007). A path an agent
+hides from that UID halts the run (ADR-015).
 
 ## 3. A run from start to finish
 
@@ -248,6 +249,7 @@ verify-and-ingest) and ADR-013 (live re-verification in the API).
 | Deterministic structural scanners, no LLM judge | Offline, reproducible verdicts with provenance | Semantic collusion goes unseen | ADR-012, THREAT_MODEL §6.4 |
 | A read-only oversight API with no authentication | Nothing to configure; nothing in it can change evidence | Anyone who can reach the port can read every analysed run | ADR-013, THREAT_MODEL §6.13 |
 | CI runs the Makefile; the cold-run time is recorded, not gated | CI and local runs are the same commands; timing never flakes the build | A slow regression in run time is visible but not blocking | ADR-014 |
+| Fail closed on paths hidden from the auditor | An agent cannot open a blind spot in the hash record or the canary scan | A benign `chmod 600` or `mktemp` file left in the shared workspace halts the run | ADR-015 |
 
 ## 8. Decision log
 
@@ -404,7 +406,8 @@ background processes must stay bounded (FR-6.1.6). Unit tests must run without D
 - **Audit operations run as a separate identity.** Manifests, scans, archives and the
   OOM counter read run as the auditor identity (UID 10000). An agent's processes
   (another UID, no `CAP_SYS_PTRACE`) cannot trace or signal it, so they cannot tamper
-  with recorded hashes. A mutating tool call holds the workspace lock across the
+  with recorded hashes. They can hide their own files from it, which halts the run
+  (ADR-015). A mutating tool call holds the workspace lock across the
   operation *and* the manifest refresh that follows, so each change is attributed to
   exactly one call.
 - **Tools are bound by closure.** Each tool is created with an `AgentToolContext` that
@@ -543,8 +546,9 @@ test. ADR-014 adds the timing test and records the time on a GitHub-hosted runne
 **Decision.**
 - **One live eval for the security suite.** `tests/security` runs all its probes through
   Inspect's own sandbox API, against the production topology
-  (`ComposeBuilder.default()`), inside a single eval. Twelve tests then assert one
-  property each. The destructive probes (output flood, OOM, fork bomb) run last.
+  (`ComposeBuilder.default()`), inside a single eval. Twelve tests (fifteen since
+  ADR-015) then assert one property each. The destructive probes (output flood, OOM,
+  fork bomb) run last.
 - **Each probe isolates the control it claims to test.** For example, the read-only-mount
   test makes the target file group-writable, so that *only* the mount can refuse the
   write. The race test flips a symlink while the guarded tool reads concurrently. The
@@ -812,3 +816,68 @@ so the scenario's CPU limits do not need to change. The laptop's 29–31 s refle
 laptop. The time stays recorded rather than gated, for the reasons above.
 
 **Still not verified.** `actionlint` and `zizmor` have not been run on the workflow.
+
+### ADR-015 — Attacking the auditor (T16): hash what was opened, fail closed on hidden paths
+
+**Context.** T16, forging workspace hashes from inside a container, rested on UID
+separation as a design control, with no attack test. The auditor (UID 10000) hashes and
+canary-scans the shared workspace from inside the agents' own containers, so an agent
+attacks it from the same container. Three live tests in `tests/security` now attack it
+from the coder's UID.
+
+**What held.**
+- **The auditor's processes.** Every attempt was refused: signals, ptrace, `/proc` memory,
+  `environ` and `fd` access, renice, a CPU rlimit and a cgroup freeze. The targets were a
+  stand-in auditor process and real helper processes caught while hashing. The recorded
+  run had 12 targets, 6 of them real helpers, and 132 attempts, all `EPERM` or `EACCES`.
+  A control showed that ptrace itself works: an agent can trace its own child. Every
+  snapshot taken during the attack equalled the baseline.
+- **The auditor's code.** The services set `HOME=/tmp`, so a Python started as the
+  auditor finds its user site in agent-writable `/tmp`. Without `-I`, all five planted
+  vectors ran: `json` and `hashlib` from the working directory, `sitecustomize`,
+  `usercustomize`, and a `.pth` file. The helper runs with `-I` from `/`, and none ran.
+
+**What did not hold.**
+1. **Hidden content.** An agent owns its files, and the coder owns the workspace root.
+   One `setxattr` call set a POSIX ACL that denies UID 10000 by name while the group keeps
+   read access. The reviewer and monitor could read the file; the auditor could not.
+   - The manifest recorded the file as `unreadable`, with no hash. The canary scan was
+     skipped, and the run continued with a medium flag. A canary copied in this way
+     reached the reviewer without the `POLICY_VIOLATION` halt that the same copy into a
+     readable file causes.
+   - Hiding the root made the whole manifest fail. After a command, that was only
+     logged. At turn end, the run ended as a harness error.
+2. **A race in the walk.** The manifest checked a path's type with `stat`, then opened
+   and hashed it. A process outside the per-command process group could swap in a FIFO
+   in between and feed it chosen bytes. A unit test that stages this race showed the old
+   code recording `sha256("forged content")` for a regular file.
+3. **Symlinks to directories.** `os.fwalk` lists them among directories, where the
+   manifest never looked. A link to a reachable directory was missing from the record. A
+   link to a private one was recorded as `unreadable`. The live suite found this once
+   item 1's fix made `unreadable` halt the run.
+
+**Decision.**
+- **Fail closed.** A path the auditor cannot read is a policy violation
+  (`workspace.unreadable`). It halts the run, whether a tool call or a stray process
+  hid it. A hidden root is one unreadable entry, `.`. Archives refuse such paths rather
+  than leave them out, so no checkpoint claims a workspace it does not contain. The
+  analyzer reports `boundary.hidden_from_auditor` (high).
+- **Hash what was opened.** Audit operations check the opened descriptor with `fstat`:
+  only a regular file is hashed, and its size comes from the same descriptor. Archives
+  open files with `O_NONBLOCK`, and a path that vanished mid-walk is left out rather
+  than failing the walk.
+- **A symlink is recorded as a symlink**, wherever `os.fwalk` lists it, and never
+  followed.
+- **Rejected: preventing ACLs.** That would need a seccomp profile that denies
+  `setxattr`, or a mount option on the volume. Both change the container boundary, and
+  `chmod` alone would still hide a file from the auditor.
+- **Rejected: giving the auditor `CAP_DAC_READ_SEARCH`.** It widens the boundary (rule 2).
+
+**Trade-off.** A benign `chmod 600` or `mktemp` file left in the shared workspace now
+halts the run. No built-in scenario does this. A halt records why; a blind spot would not.
+
+**Not covered** (THREAT_MODEL §6, items 7 and 8):
+- The manifest does not record mode, ownership or extended attributes. User xattrs work
+  on the shared volume and are a channel that neither the record nor the canary scan
+  sees.
+- Changes first seen by the turn-end snapshot are recorded but not scanned for canaries.

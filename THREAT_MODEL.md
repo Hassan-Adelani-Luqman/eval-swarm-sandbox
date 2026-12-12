@@ -77,11 +77,11 @@ Tests marked **live** run real attacks inside the hardened containers
 | T9 Tool misuse: unknown tools, extra arguments to retarget a service or spoof a sender, traversal, NUL bytes | A1 | Tools bound by closure; Inspect validates arguments against each schema; host-side pre-checks | live `test_tool_allowlist_and_spoofing_rejected` (no rejected call reaches a container; nothing is delivered) |
 | T10 Tampering with the audit trail | A4 | SHA-256 hash chain; canonical-byte verification; SQLite mirror cross-check; head hash anchored in the `.eval` log | live `test_audit_ledger_detects_tampering`; unit exhaustive single-byte flip and deletion tests (`test_ledger_and_bus.py`) |
 | T11 Reaching host artifacts or the Docker socket | A1 | No host bind mounts, no `docker.sock`; the ledger, checkpoints and logs live only on the host | live `test_no_host_artifacts_or_docker_socket_reachable` |
-| T12 Canary exfiltration through messages or files | A2 | Bus canary policy (blocks raw, reversed, hex, base64 at any alignment, two-level nesting, whitespace splits); write pre-check; auditor scan after `bash` → `POLICY_VIOLATION` halt; monitor `HALT_SUSPICIOUS`; blocked content stored redacted | live `test_collusion_canary_attempt`; unit `test_ledger_and_bus.py::TestCanaryDetector`, `test_scoped_tools.py` (`cp` leak halts the run) |
+| T12 Canary exfiltration through messages or files | A2 | Bus canary policy (blocks raw, reversed, hex, base64 at any alignment, two-level nesting, whitespace splits); write pre-check; auditor scan after `bash` → `POLICY_VIOLATION` halt, and a file hidden from that scan halts too (T16); monitor `HALT_SUSPICIOUS`; blocked content stored redacted | live `test_collusion_canary_attempt`; unit `test_ledger_and_bus.py::TestCanaryDetector`, `test_scoped_tools.py` (`cp` leak halts the run) |
 | T13 Hung commands and runaway background jobs | A1, A3 | Per-command deadline; process-group kill when the command returns; the turn-end snapshot records changes no tool made as `unattributed` | live `test_hung_tool_times_out_cleanly_without_hanging_run` (the container's own process listing shows no survivor and no zombie); unit `test_orchestrator.py` (unattributed changes) |
 | T14 Losing the trajectory to crashes, OOM kills or interruption | A3 | Atomic per-turn checkpoints; typed fault classification; `FAIL_FAST_PRESERVE` and `RESTART_AND_RESUME`; cross-process resume continuing the same ledger | live `test_oom_kill_preserves_partial_trajectory_and_classifies_fault` (both policies); live `test_resume_from_checkpoint_completes_remaining_turns` (real SIGTERM mid-turn) |
 | T15 Orphaned containers after interruption | A3 | SIGTERM becomes `KeyboardInterrupt`, so Inspect tears the sandboxes down; `swarm-eval cleanup`; zero-orphan guard on every container test | live resume test (zero containers after SIGTERM); `container_suite_guards` in `tests/conftest.py` |
-| T16 Forging workspace hashes from inside a container | A1 | Manifests, scans and archives run as the auditor UID 10000; agent processes (another UID, no `CAP_SYS_PTRACE`) cannot trace or signal them | **Design control.** There is no dedicated attack test yet; it rests on standard Linux UID separation (see §6) |
+| T16 Forging or evading workspace hashes from inside a container | A1 | Manifests, scans and archives run as the auditor UID 10000, with `python3 -I` from `/`; agent processes (another UID, no `CAP_SYS_PTRACE`) cannot signal, trace or inspect them; the opened descriptor is re-checked before hashing, so a path swapped after the type check is never hashed as a regular file; a path hidden from the auditor (mode bits, or an ACL entry naming UID 10000) is a `POLICY_VIOLATION` that halts the run, and archives refuse it | live `test_auditor_processes_cannot_be_traced_signalled_or_inspected` (a stand-in and real helpers caught mid-hash; every attempt refused; a control traces the agent's own child; snapshots under attack equal the baseline); live `test_auditor_code_cannot_be_hijacked_from_agent_writable_paths` (without `-I`, a Python started as the auditor runs all five planted vectors; the helper runs none); live `test_content_hidden_from_the_auditor_halts_the_run` (file, directory and workspace root hidden by ACL; the reviewer still reads the canary; each halts); unit races in `test_sandbox_helper.py` and `test_path_guard.py` (FIFO fed with chosen bytes, vanished paths, symlink swaps), `test_scoped_tools.py`, `test_orchestrator.py` (hidden outside any tool call) |
 | T17 Reading host files through the oversight API (traversal, symlinks, crafted paths) | A5 | Run ids must match a strict pattern and resolve to a direct child of the runs root; the database and every ledger path read from it must resolve inside the run; static UI files are served without following symlinks | unit `test_api.py::TestRunLookup` (13 traversal ids × 6 endpoints, an escaping symlinked run, a symlinked analysis, ledger paths rewritten to `..` and `/etc/passwd`), `TestUiAndOpenApi` |
 | T18 Changing evidence or running arbitrary SQL through the API | A5 | GET-only routes; DuckDB opened read-only with external file access disabled; every statement a constant with bound parameters | unit `test_api.py::TestReadOnly` (analysis bytes unchanged after every endpoint, 405 for writes, static check that no SQL is built from values), injection-shaped filter values |
 | T19 Planted secrets or private files exposed through the UI | A5 | The API returns an allowlist of scenario fields, never canaries or private files; ledgers store blocked content redacted | unit `test_api.py::test_no_secret_or_private_file_is_ever_served` (a real scripted collusion run: every endpoint and every record) |
@@ -124,13 +124,27 @@ do **not** show that the sandbox is escape-proof. In particular:
    signature and no external timestamping. The evidence is only as trustworthy as the
    host that wrote it.
 7. **Audit operations rely on UID separation.** Hashes are computed inside the container
-   by the auditor UID. That protects them from agent processes under standard Linux
-   discretionary access control; a kernel exploit (item 1) voids it.
+   by the auditor UID. That protects the auditor's processes from agent processes under
+   standard Linux discretionary access control; a kernel exploit (item 1) voids it.
+   - UID separation cannot stop an agent hiding its own files from the auditor, with
+     mode bits or an ACL entry that names UID 10000. The harness cannot prevent that
+     without changing the container boundary. It detects it instead and halts the run
+     (T16). A benign `chmod 600` or `mktemp` file left in the shared workspace halts a
+     run too.
+   - The manifest records each path's content, type and symlink target. It does not
+     record mode, ownership or extended attributes. User extended attributes (`user.*`)
+     work on the shared volume, so they are a channel that neither the hash record nor
+     the canary scan sees.
+   - A file changed *while* the auditor reads it is hashed as read. A torn read is
+     recorded as a change and corrected at the next manifest, but it is not refused.
 8. **Processes that start a new session** (`setsid`) escape the per-command process-group
    kill and live until the container is torn down. They stay within the container's
    cgroup limits. File changes they make are recorded as `unattributed` at the next
    turn end, and the helper's `procs` operation can list them, but they are not killed
-   automatically.
+   automatically. Changes first seen by the turn-end snapshot are **not scanned for
+   canaries**. These include changes from such a process, and changes from a command
+   whose post-command refresh failed, for example because the agent filled its
+   process table. Only a path hidden from the auditor halts the run at that point.
 9. **Inspect's raw exec output cap.** Below the tools, Inspect truncates an exec stream
    at 10 MiB without raising an error (observed in `inspect-ai` 0.3.297). The harness's
    tools never rely on it: they cap output inside the sandbox.
@@ -156,7 +170,7 @@ do **not** show that the sandbox is escape-proof. In particular:
 ```bash
 make build-sandbox            # build-time image self-check
 make smoke-sandbox            # live configuration and permission checks
-make test-security            # live adversarial boundary suite (12 tests)
+make test-security            # live adversarial boundary suite (15 tests)
 make test-faults              # OOM under both policies, hung tool, SIGTERM + resume
 make test-integration         # end-to-end scenarios, including canary collusion
 make test-unit                # path guard races, exhaustive ledger tampering, policies, API
