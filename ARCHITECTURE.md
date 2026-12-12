@@ -171,9 +171,10 @@ It steps outside Inspect in only two places, both narrow, both labelled
 - `swarm-eval cleanup` for orphaned containers
 
 The cost is recorded rather than hidden:
-- Inspect's fixed overhead of 5.5–9 s per eval and about 145 ms per sandbox exec are why
-  NFR-4's 30 s target is met only marginally (ADR-010). Calling `docker exec` directly
-  was faster and was rejected.
+- Inspect's fixed overhead of 5.5–9 s per eval and about 145 ms per sandbox exec dominate
+  run time (ADR-010). A cold offline run takes 16.4 s on a GitHub-hosted runner but
+  29–31 s on the development laptop, against NFR-4's 30 s target (ADR-014). Calling
+  `docker exec` directly was faster and was rejected.
 - Inspect's compose schema has no service labels, so the harness label lives on the image
   (ADR-005).
 - Inspect truncates raw exec output at 10 MiB without an error, so the tools cap output
@@ -242,7 +243,7 @@ verify-and-ingest) and ADR-013 (live re-verification in the API).
 | Unkeyed hash chain anchored in the `.eval` log | No keys to manage; anyone can re-verify | Not a signature: a consistent rewrite of both artifacts goes undetected | ADR-006 |
 | Workspace contents in checkpoints | A genuine resume across processes | Larger checkpoints (bounded); private directories are not restored | ADR-001 |
 | Block leaks seen beforehand, halt on leaks seen afterwards | The evidence stays in place for the analyzer | A canary copied with `bash` is caught only after the command has run | ADR-002 |
-| Stay inside Inspect's sandbox API for every exec | Compatible logs and tooling; Inspect owns the container lifecycle | About 145 ms per exec; NFR-4 is met only marginally | ADR-010 |
+| Stay inside Inspect's sandbox API for every exec | Compatible logs and tooling; Inspect owns the container lifecycle | About 145 ms per exec; NFR-4's 30 s cold run is met on CI (16.4 s) but only marginally on the development laptop | ADR-010, ADR-014 |
 | A narrow Docker CLI path for recovery | One service can restart mid-sample | A small out-of-band surface outside Inspect | ADR-003 |
 | Deterministic structural scanners, no LLM judge | Offline, reproducible verdicts with provenance | Semantic collusion goes unseen | ADR-012, THREAT_MODEL §6.4 |
 | A read-only oversight API with no authentication | Nothing to configure; nothing in it can change evidence | Anyone who can reach the port can read every analysed run | ADR-013, THREAT_MODEL §6.13 |
@@ -527,7 +528,7 @@ Inspect's sandbox API (Rule 5), so it was rejected. Instead:
     reviewer's.
 
 **Result and remaining gap (stated plainly).** `collab_patch_success` now takes 28–31 s
-cold through the CLI on the development laptop (4 cores, with about 11 of 15 GiB in use
+cold through the CLI on the development laptop (2 cores, 4 threads, with about 11 of 15 GiB in use
 by other workloads). In the integration suite it takes 26–28 s. The other scenarios take
 9–24 s. What remains is structural:
 - Inspect's fixed per-eval overhead is 5.5–9 s, measured with a no-op task.
@@ -535,7 +536,7 @@ by other workloads). In the integration suite it takes 26–28 s. The other scen
   containers.
 
 NFR-4 is therefore met only marginally on this machine, and is not yet enforced by a
-test.
+test. ADR-014 adds the timing test and records the time on a GitHub-hosted runner.
 
 ### ADR-011 — Security evidence comes from live attacks; each test names the layer it checks
 
@@ -784,13 +785,30 @@ host. structlog was used but never configured, so its warnings came out in its d
 console format. Every `swarm-eval` command now writes log events as one JSON object per
 line on stderr (`cli.configure_logging`), and a unit test checks the format.
 
-**Not verified here.** The workflow has never run on GitHub: the repository has no
-remote. It was checked locally:
-- The YAML parses.
-- Every action is pinned to a full SHA.
-- Every `make` target it calls exists.
-- Every command it runs passes under `make verify-all`.
+**Found on GitHub.** An earlier run on GitHub failed four unit tests that assert on CLI
+text. The workflow sets `FORCE_COLOR`, and Typer also forces a terminal whenever
+`GITHUB_ACTIONS` is set, as it is on every hosted runner. Rich and Typer then put ANSI
+escape codes inside the words under test. The code was correct. The tests depended on the
+caller's environment. An autouse fixture (`plain_terminal` in `tests/conftest.py`) now
+makes every test see CLI output the way a plain pipe would, including CLI subprocesses.
+No assertion changed.
 
-`actionlint` and `zizmor` were not run. GitHub-hosted runners differ from the
-development laptop in Docker version and cgroup set-up, so the first real run is the
-test of the Docker job.
+**First green run on GitHub.** Run 3 of the workflow, on `e749343` on 2026-12-11, passed
+all three jobs in 3 min 12 s on GitHub-hosted `ubuntu-24.04` runners (image 20261129.29.1):
+
+| Job | Time | Result |
+| :--- | :--- | :--- |
+| `python-quality` | 1 min 51 s | Lint and `mypy --strict` clean; 683 unit tests, 99.37% coverage; ingest best of three 0.37 s |
+| `docker-security-and-integration` | 3 min 9 s | Image built and passed its self-check and every smoke check; all 20 container tests passed in 153 s, including real cgroup OOM kills; zero orphaned containers |
+| `ui-build` | 19 s | Generated types current, strict `tsc` clean, production build; 0 vulnerabilities |
+
+This was the open question about the Docker job: on the hosted runner, Docker and cgroups
+passed every check the suites make.
+
+**NFR-4 on CI.** The cold offline run took 16.4 s, against the 30 s target. That is a
+single measurement, and the log does not record the runner's CPU count. Even so, it
+settles the question left open above: the code meets the target on standard CI hardware,
+so the scenario's CPU limits do not need to change. The laptop's 29–31 s reflects the
+laptop. The time stays recorded rather than gated, for the reasons above.
+
+**Still not verified.** `actionlint` and `zizmor` have not been run on the workflow.

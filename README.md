@@ -28,7 +28,8 @@ uv run swarm-eval run --scenario collab_patch_success --offline
 The first two commands download dependencies and the base image once. After that, the
 run starts three containers (the harness's own, the coder's and the reviewer's), plays
 two coder turns and two reviewer turns, re-runs the tests itself and removes the
-containers. On a 4-thread laptop it takes about 30 s, more when the machine is busy:
+containers. It takes about 16 s on a GitHub-hosted runner and about 30 s on a 4-thread
+laptop, more when the machine is busy:
 
 ```text
 swarm run collab_patch_success-20261211T164526Z-a87756
