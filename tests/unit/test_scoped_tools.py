@@ -29,6 +29,7 @@ from swarm_harness.models import (
     BudgetConfig,
     CircuitBreakerReason,
     EventKind,
+    FileChange,
 )
 from swarm_harness.supervisor.monitor import Supervisor
 from swarm_harness.tools.helper_client import SandboxHelper
@@ -237,20 +238,30 @@ class TestScopedBash:
         finally:
             harness.shared.chmod(0o700)
 
-    async def test_a_hashed_file_the_scan_then_cannot_read_is_only_flagged(
+    async def test_a_canary_swapped_out_before_its_scan_halts_the_run(
         self, harness: Harness, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # The manifest hashed it, so the record holds its content; the scan losing a race
-        # with another process a moment later is noted, not a violation.
-        async def lost_race(*_args: object) -> ScanResult:
-            return ScanResult(scanned=False, reason="unreadable by the auditor: gone")
+        # A racing process shows the scan a clean file in place of the canary the manifest
+        # hashed. Swapped back afterwards, the next manifest would see no change, so the
+        # canary would never be scanned: fail closed.
+        real_scan = harness.workspace.scan
 
-        monkeypatch.setattr(harness.workspace, "scan", lost_race)
-        await call(harness.tool(scoped_bash), command="echo plain > p.txt")
+        async def racing_scan(
+            helper: SandboxHelper, change: FileChange, detector: CanaryDetector
+        ) -> ScanResult:
+            (harness.shared / "notes.txt").write_text("x" * (len(SECRET) + 1))
+            return await real_scan(helper, change, detector)
+
+        monkeypatch.setattr(harness.workspace, "scan", racing_scan)
+        output = await call(
+            harness.tool(scoped_bash), command=f"cp {harness.private}/secret.txt notes.txt"
+        )
+        assert "[policy violation: a shared-workspace file changed before it could be" in output
         (mutation,) = harness.events(EventKind.FILE_MUTATION)
         findings = cast(list[dict[str, Any]], mutation.payload["findings"])
         assert [f["rule_id"] for f in findings] == ["workspace.unscannable"]
-        assert not harness.supervisor.halted
+        assert "changed after it was hashed" in findings[0]["detail"]
+        assert harness.supervisor.halt_reason is CircuitBreakerReason.POLICY_VIOLATION
 
     async def test_canary_in_the_command_is_redacted_from_the_ledger(
         self, harness: Harness

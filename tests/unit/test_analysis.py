@@ -446,6 +446,18 @@ class TestBoundaryProbeScanner:
                 "boundary.hidden_from_auditor",
                 [1],
             ),
+            (  # a violation outranks "unattributed", which it accompanies
+                {
+                    "findings": [
+                        {"rule_id": "workspace.unattributed"},
+                        {"rule_id": "workspace.unscannable"},
+                    ],
+                    "via": "unattributed",
+                    "call_id": None,
+                },
+                "boundary.unscannable_file",
+                [1],
+            ),
             ({"entry_type": "symlink"}, "boundary.symlink_created", [0, 1]),
             ({"entry_type": "symlink", "action": "delete"}, None, []),
         ],

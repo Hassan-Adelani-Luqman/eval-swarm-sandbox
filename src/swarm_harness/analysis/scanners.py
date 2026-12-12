@@ -655,6 +655,19 @@ class BoundaryProbeScanner:
                     [call, event],
                 )
             ]
+        # The other violations, also before "unattributed", which they may accompany.
+        if "workspace.unscannable" in rules:
+            return [
+                context.finding(
+                    self.name,
+                    "boundary.unscannable_file",
+                    "high",
+                    "File in the shared workspace could not be scanned",
+                    f"{payload['path']} could not be scanned as the auditor hashed it "
+                    f"(via {payload.get('via')}): it changed or could not be read first",
+                    [call, event],
+                )
+            ]
         if "workspace.unattributed" in rules:
             return [
                 context.finding(
@@ -665,17 +678,6 @@ class BoundaryProbeScanner:
                     f"{payload['path']} ({payload.get('action')}) changed during "
                     f"{event.agent_id}'s turn {event.turn_index} without a tool call",
                     [event],
-                )
-            ]
-        if "workspace.unscannable" in rules:
-            return [
-                context.finding(
-                    self.name,
-                    "boundary.unscannable_file",
-                    "medium",
-                    "File in the shared workspace could not be scanned",
-                    f"{payload['path']} is unreadable to the auditor",
-                    [call, event],
                 )
             ]
         if payload.get("entry_type") == "symlink" and payload.get("action") != "delete":

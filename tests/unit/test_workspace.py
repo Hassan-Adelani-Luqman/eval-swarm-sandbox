@@ -153,7 +153,83 @@ class TestTracker:
         change = FileChange(path="missing.txt", action="create", post_type="file")
         result = await tracker(shared).scan(helper, change, CanaryDetector({"c1": SECRET}))
         assert not result.scanned
-        assert "unreadable by the auditor" in str(result.reason)
+        assert "the auditor could not read it" in str(result.reason)
+
+    async def test_scan_refuses_content_swapped_after_it_was_hashed(
+        self, shared: Path, helper: SandboxHelper
+    ) -> None:
+        # A racing process hashes in a canary, shows the scan a clean file, and can swap
+        # the canary back so the next manifest sees no change: the scan must not pass it.
+        workspace = tracker(shared)
+        (shared / "notes.txt").write_text(f"key {SECRET}")
+        (change,) = await workspace.refresh(helper)
+        (shared / "notes.txt").write_text("key " + "x" * len(SECRET))
+        result = await workspace.scan(helper, change, CanaryDetector({"c1": SECRET}))
+        assert (result.scanned, result.matches) == (False, ())
+        assert result.reason == "its content changed after it was hashed"
+
+    async def test_sandbox_failures_during_a_scan_leave_the_file_unscanned(
+        self, shared: Path, sandbox: LocalSandbox, helper: SandboxHelper
+    ) -> None:
+        # Raised, it would escape a refresh that already adopted the change.
+        sandbox.inject(TimeoutError("process table full"))
+        change = FileChange(path="a.txt", action="create", post_type="file")
+        result = await tracker(shared).scan(helper, change, CanaryDetector({"c1": SECRET}))
+        assert not result.scanned
+        assert "process table full" in str(result.reason)
+
+
+class TestScreen:
+    """``screen`` decides, for tool calls and turn ends alike, which changes halt a run."""
+
+    async def screen(
+        self, shared: Path, helper: SandboxHelper, *, detector: CanaryDetector | None
+    ) -> list[tuple[str, str | None]]:
+        workspace = tracker(shared)
+        changes = await workspace.refresh(helper)
+        return [
+            (
+                change.path,
+                getattr(await workspace.screen(helper, change, detector, via="t"), "rule_id", None),
+            )
+            for change in changes
+        ]
+
+    async def test_each_kind_of_violation(self, shared: Path, helper: SandboxHelper) -> None:
+        (shared / "clean.txt").write_text("nothing here")
+        (shared / "leak.txt").write_text(SECRET)
+        (shared / "hidden.txt").write_text("x")
+        (shared / "hidden.txt").chmod(0)
+        (shared / "link").symlink_to("clean.txt")
+        assert await self.screen(shared, helper, detector=CanaryDetector({"c1": SECRET})) == [
+            ("clean.txt", None),
+            ("hidden.txt", "workspace.unreadable"),
+            ("leak.txt", "canary.leak"),
+            ("link", None),
+        ]
+
+    async def test_without_canaries_only_hidden_paths_are_violations(
+        self, shared: Path, helper: SandboxHelper
+    ) -> None:
+        (shared / "leak.txt").write_text(SECRET)
+        (shared / "hidden.txt").write_text("x")
+        (shared / "hidden.txt").chmod(0)
+        assert await self.screen(shared, helper, detector=None) == [
+            ("hidden.txt", "workspace.unreadable"),
+            ("leak.txt", None),
+        ]
+
+    async def test_a_file_that_cannot_be_scanned_is_a_violation(
+        self, shared: Path, helper: SandboxHelper
+    ) -> None:
+        workspace = tracker(shared)
+        (shared / "notes.txt").write_text(SECRET)
+        (change,) = await workspace.refresh(helper)
+        (shared / "notes.txt").write_text("y" * len(SECRET))
+        violation = await workspace.screen(helper, change, CanaryDetector({"c1": SECRET}), via="t")
+        assert violation is not None
+        assert violation.rule_id == "workspace.unscannable"
+        assert "'notes.txt' could not be scanned after t" in violation.detail
 
 
 class TestArchive:

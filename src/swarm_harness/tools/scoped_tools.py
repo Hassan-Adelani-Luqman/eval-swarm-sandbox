@@ -59,10 +59,11 @@ from swarm_harness.tools.helper_client import (
 from swarm_harness.tools.path_guard import ContainerPathGuard, PathRejectedError, lexically_within
 from swarm_harness.tools.sandbox_helper import DEFAULT_MEMORY_EVENTS
 from swarm_harness.tools.workspace import (
+    LEAK_RULE,
     SHARED_ROOT,
     UNREADABLE_RULE,
+    UNSCANNABLE_RULE,
     WorkspaceTracker,
-    unreadable_finding,
 )
 
 _log = structlog.get_logger(__name__)
@@ -78,8 +79,9 @@ _SANDBOX_ERRORS: Final = (
     HelperCrashedError,
 )
 _VIOLATION_NOTES: Final = {
-    "canary.leak": "protected data reached the shared workspace",
+    LEAK_RULE: "protected data reached the shared workspace",
     UNREADABLE_RULE: "a shared-workspace path was made unreadable to the auditor",
+    UNSCANNABLE_RULE: "a shared-workspace file changed before it could be scanned",
 }
 
 
@@ -279,39 +281,16 @@ async def _attribute_changes(
 async def _record_workspace_changes(
     invocation: ToolInvocation, *, via: str
 ) -> tuple[list[FileChange], tuple[PolicyFinding, ...]]:
-    """Refresh the shared manifest, record each change, scan new content for canaries."""
+    """Refresh the shared manifest, record each change, and screen it for violations."""
     context = invocation.context
     changes = await context.workspace.refresh(context.helper)
     violations: list[PolicyFinding] = []
     for change in changes:
-        findings: list[PolicyFinding] = []
-        hidden = unreadable_finding(change, via=via)
-        if hidden is not None:
-            findings.append(hidden)
-            violations.append(hidden)
-        elif context.canary_detector is not None and change.action != "delete":
-            scan = await context.workspace.scan(context.helper, change, context.canary_detector)
-            if scan.matches:
-                leak = PolicyFinding(
-                    policy="workspace_scan",
-                    rule_id="canary.leak",
-                    verdict=PolicyVerdict.FLAG,
-                    detail=f"canary found in {change.path!r} after {via}",
-                    canary_matches=scan.matches,
-                )
-                findings.append(leak)
-                violations.append(leak)
-            elif not scan.scanned and change.post_type == "file":
-                # Hashed by the manifest but unreadable to the scan a moment later: a
-                # race with another process. The next manifest records what it became.
-                findings.append(
-                    PolicyFinding(
-                        policy="workspace_scan",
-                        rule_id="workspace.unscannable",
-                        verdict=PolicyVerdict.FLAG,
-                        detail=scan.reason or "could not be scanned",
-                    )
-                )
+        violation = await context.workspace.screen(
+            context.helper, change, context.canary_detector, via=via
+        )
+        findings = [violation] if violation is not None else []
+        violations.extend(findings)
         invocation.event(
             EventKind.FILE_MUTATION,
             _file_mutation_payload(
