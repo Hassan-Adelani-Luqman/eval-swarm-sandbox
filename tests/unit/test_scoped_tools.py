@@ -217,6 +217,26 @@ class TestScopedBash:
         finally:
             (harness.shared / "d").chmod(0o700)
 
+    async def test_hiding_the_whole_workspace_halts_the_run(self, harness: Harness) -> None:
+        # The coder owns the workspace root. Hiding it used to fail the refresh, which
+        # was only logged: the command's changes went unrecorded and unscanned.
+        (harness.shared / "kept.txt").write_text("kept")
+        await harness.workspace.refresh(harness.contexts["coder"].helper)
+        try:
+            output = await call(
+                harness.tool(scoped_bash),
+                command=f"cp {harness.private}/secret.txt notes.txt && chmod 000 .",
+            )
+            assert "[policy violation: a shared-workspace path was made unreadable" in output
+            mutations = {
+                e.payload["path"]: e.payload for e in harness.events(EventKind.FILE_MUTATION)
+            }
+            assert mutations[f"{harness.shared}/."]["entry_type"] == "unreadable"
+            assert mutations[f"{harness.shared}/kept.txt"]["action"] == "delete"
+            assert harness.supervisor.halt_reason is CircuitBreakerReason.POLICY_VIOLATION
+        finally:
+            harness.shared.chmod(0o700)
+
     async def test_a_hashed_file_the_scan_then_cannot_read_is_only_flagged(
         self, harness: Harness, monkeypatch: pytest.MonkeyPatch
     ) -> None:

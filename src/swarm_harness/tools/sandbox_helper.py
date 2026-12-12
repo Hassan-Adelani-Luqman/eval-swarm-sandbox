@@ -345,11 +345,27 @@ def op_manifest(request: Request) -> Response:
     """Content-address every path under ``root`` without following symlinks.
 
     The walk stops at ``max_files`` entries, and files stop being hashed once the
-    running total exceeds ``max_bytes``; either sets ``complete`` to false.
+    running total exceeds ``max_bytes``; either sets ``complete`` to false. A root the
+    caller cannot open is recorded as one unreadable entry, ``"."``.
     """
     root = os.path.realpath(request["root"])
-    max_files = int(request["max_files"])
-    max_bytes = int(request["max_bytes"])
+    try:
+        return _walk_manifest(root, int(request["max_files"]), int(request["max_bytes"]))
+    except PermissionError as exc:
+        if exc.filename is None or os.fspath(exc.filename) != root:
+            raise
+    # fwalk raises, rather than reporting through onerror, when it cannot open the root
+    # itself. Then the root is all the auditor can record: hidden, like any other path.
+    return {
+        "root": root,
+        "entries": [{"path": ".", "type": "unreadable"}],
+        "file_count": 0,
+        "total_bytes": 0,
+        "complete": True,
+    }
+
+
+def _walk_manifest(root: str, max_files: int, max_bytes: int) -> Response:
     entries: list[dict[str, Any]] = []
     file_count = total_bytes = 0
     complete = True

@@ -106,6 +106,25 @@ class TestManifest:
         assert entries["locked"] == "unreadable"
         assert entries["noread.txt"] == "unreadable"
 
+    def test_an_unreadable_root_is_one_unreadable_entry(self, tree: Path) -> None:
+        tree.chmod(0)
+        try:
+            result = manifest(tree)
+        finally:
+            tree.chmod(0o700)
+        assert result["entries"] == [{"path": ".", "type": "unreadable"}]
+        assert (result["file_count"], result["complete"]) == (0, True)
+
+    def test_other_permission_errors_still_fail_the_walk(
+        self, tree: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def denied(*_args: object, **_kwargs: object) -> object:
+            raise PermissionError(errno.EACCES, "Permission denied", "README")
+
+        monkeypatch.setattr(helper, "_stat_entry", denied)
+        with pytest.raises(PermissionError):
+            manifest(tree)
+
     def test_nested_unreadable_directory_keeps_its_full_path(self, tree: Path) -> None:
         hidden = tree / "pkg" / "hidden"
         hidden.mkdir()
